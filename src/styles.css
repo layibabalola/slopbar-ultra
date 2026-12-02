@@ -247,11 +247,11 @@ body.panel #accounts { flex: 1 1 auto; min-height: 0; overflow-y: auto; scrollba
 
 /* Compact layout: one line per account, laid out as a grid so that the machines under the name
    can run on under the badge, sparkline and percentage. Gaps are margins: a row without a problem
-   mark or overlap badge keeps no empty gap for it. */
+   mark, monitoring mark or overlap badge keeps no empty gap for it. */
 .compact-list { display: flex; flex-direction: column; gap: 2px; }
 .acct.line {
-  display: grid; grid-template-columns: auto minmax(0, 1fr) auto auto auto auto auto;
-  grid-template-areas: "mark name problem badge spark pct use"; align-items: center;
+  display: grid; grid-template-columns: auto minmax(0, 1fr) auto auto auto auto auto auto;
+  grid-template-areas: "mark name problem monitor badge spark pct use"; align-items: center;
   margin: 0; padding: 5px 8px; min-height: 34px;
 }
 .acct.line .who { display: contents; }
@@ -267,7 +267,7 @@ body.panel #accounts { flex: 1 1 auto; min-height: 0; overflow-y: auto; scrollba
    so that two full computer names fit; Use spans both lines. The row keeps its height
    (15 + 13 + 2 × 2 + borders = 34). */
 .acct.line:has(.where) {
-  grid-template-areas: "mark name problem badge spark pct use" "mark where where where where where use";
+  grid-template-areas: "mark name problem monitor badge spark pct use" "mark where where where where where where use";
   grid-template-rows: 15px 13px; padding-block: 2px;
 }
 .acct.line .where { grid-area: where; }
@@ -293,6 +293,9 @@ body.panel #accounts { flex: 1 1 auto; min-height: 0; overflow-y: auto; scrollba
   border: 1.5px solid var(--text-3); border-top-color: var(--text); animation: spin 0.7s linear infinite;
 }
 .acct.line .problem { color: var(--warn); font-weight: 700; padding: 0 2px; }
+.acct.line .monitor.mark { grid-area: monitor; display: inline-flex; align-items: center; margin: 0 0 0 6px; padding: 1px 3px; border: 0; border-radius: 3px; background: none; color: var(--text-3); cursor: pointer; }
+.acct.line .monitor.mark:hover, .acct.line .monitor.mark:focus-visible { color: var(--text); background: var(--control-hover); }
+.acct.line .monitor.mark:disabled { opacity: 0.5; }
 
 /* The one-time offer of the compact layout. */
 #compact-offer { margin: 0 0 10px; padding: 10px 12px; border-radius: 4px; background: var(--card); border: 1px solid var(--card-stroke); }

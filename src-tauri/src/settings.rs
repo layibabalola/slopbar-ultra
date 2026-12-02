@@ -169,6 +169,9 @@ pub struct Settings {
     /// Start the monitoring sign-in on its own for an account without one once it has been in use
     /// for a few minutes (see `auto_monitor`). On unless the user turns it off.
     pub auto_connect_monitoring: bool,
+    /// Start the monitoring sign-in on its own, at once, for an account new to this machine
+    /// (see `auto_monitor`). On unless the user turns it off.
+    pub auto_connect_new_accounts: bool,
     pub calendar: Calendar,
     /// How spend totals are shown (see `ledger`).
     pub spend: SpendDisplay,
@@ -334,6 +337,7 @@ impl Default for Settings {
             switcher_hotkey: DEFAULT_SWITCHER_HOTKEY.into(),
             compact_hotkey: DEFAULT_COMPACT_HOTKEY.into(),
             auto_connect_monitoring: true,
+            auto_connect_new_accounts: true,
             calendar: Calendar::default(),
             spend: SpendDisplay::default(),
             burn: Burn::default(),
@@ -413,7 +417,7 @@ pub const LANGUAGES: [&str; 11] = ["auto", "en", "pt", "es", "fr", "de", "it", "
 /// Settings an agent may change; `last_version` is the app's own bookkeeping.
 /// `project_pins` has its own operations (see `pins`). update_settings' schema offers exactly
 /// these (`mcp::settings_patch_schema`), and run_on_machine some of them (`pairing::REMOTE_SETTINGS`).
-pub(crate) const PATCHABLE: [&str; 35] = ["rotate_at", "rotate_grace_minutes", "refresh_minutes", "providers", "language", "launch_at_login", "auto_update", "aliases", "balancer", "notifications", "subscriptions", "presence_folder", "presence_remote", "web_use", "unexpected_min_rise", "crash_records", "auto_connect_monitoring", "calendar", "switcher_hotkey", "compact_hotkey", "spend", "burn", "phone", "compact_flyout", "compact_suggested", "account_order", "onboarding_dismissed", "native_widget", "wsl_accounts", "signin_window", "account_roster", "share_readings", "switch_desktop", "sharing_open_browser", "keep_running"];
+pub(crate) const PATCHABLE: [&str; 36] = ["rotate_at", "rotate_grace_minutes", "refresh_minutes", "providers", "language", "launch_at_login", "auto_update", "aliases", "balancer", "notifications", "subscriptions", "presence_folder", "presence_remote", "web_use", "unexpected_min_rise", "crash_records", "auto_connect_monitoring", "auto_connect_new_accounts", "calendar", "switcher_hotkey", "compact_hotkey", "spend", "burn", "phone", "compact_flyout", "compact_suggested", "account_order", "onboarding_dismissed", "native_widget", "wsl_accounts", "signin_window", "account_roster", "share_readings", "switch_desktop", "sharing_open_browser", "keep_running"];
 
 /// Modifier names a shortcut may use, as the Settings window writes them.
 const HOTKEY_MODIFIERS: [&str; 4] = ["Ctrl", "Alt", "Shift", "Win"];
@@ -678,6 +682,8 @@ mod patch_tests {
         assert!(next.auto_connect_monitoring, "monitoring connects automatically by default");
         assert!(!patched(&next, &json!({ "auto_connect_monitoring": false }), false).unwrap().auto_connect_monitoring);
         assert!(serde_json::from_str::<Settings>("{}").unwrap().auto_connect_monitoring, "older settings files turn it on");
+        assert!(next.auto_connect_new_accounts && serde_json::from_str::<Settings>("{}").unwrap().auto_connect_new_accounts, "new accounts connect by default");
+        assert!(!patched(&next, &json!({ "auto_connect_new_accounts": false }), false).unwrap().auto_connect_new_accounts);
         assert!(!web.notifications.unexpected_use && web.notifications.switches);
         assert!(patched(&web, &json!({ "web_use": { "claude:a": null } }), false).unwrap().web_use.is_empty());
         let planned = patched(&next, &json!({ "subscriptions": { "claude:a": { "billing_day": 3, "monthly_cost": 100, "cancel_after": "2026-11-02" } } }), false).unwrap();
