@@ -254,8 +254,10 @@ function renderDetails(snap) {
 }
 
 /** One line per account: provider mark, name, the binding window's %, the sparkline, and Use;
- * under the name, the machines it is in use on. The row's tooltip says everything the full card
- * would (accountTip), and screen readers get the same text as the row's description. */
+ * under the name, the machines it is in use on. Only an account without monitoring carries a
+ * mark for it (the exception, so most rows stay bare); clicking it starts the same sign-in as the
+ * full card's Connect monitoring. The row's tooltip says everything the full card would
+ * (accountTip), and screen readers get the same text as the row's description. */
 function renderCompactList(snap) {
   const list = ["claude", "codex"].flatMap((p) => providerAccounts(snap, p));
   patch($accounts, `<div class="compact-list" role="list" aria-label="${esc(t("title"))}">${list.map((a, i) => {
@@ -280,6 +282,7 @@ function renderCompactList(snap) {
         <span class="who"><span class="name">${esc(accountName(a))}</span>${where
           ? `<small class="where"><span class="glyph" aria-hidden="true">\uE977</span>${esc(where)}</small>` : ""}</span>
         ${problem ? `<span class="problem" role="img" aria-label="${esc(problem)}">!</span>` : ""}
+        ${a.monitor_connected ? "" : `<button class="monitor mark" data-provider="${a.provider}" data-id="${esc(a.id)}" title="${esc(t("monitorMark"))}" aria-label="${esc(`${t("monitorConnect")}: ${accountName(a)}`)}"><span class="overlap-icon" aria-hidden="true">\uED1A</span></button>`}
         ${overlapBadge(a)}
         ${sparkline(trails[key], { tooltip: false, silent: r.shared })}
         <b class="pct ${r.shared ? "shared" : ""}" style="color:${w ? color(w.used_percent) : "var(--text-2)"}" aria-label="${esc(usedText)}">${r.shared && w ? `<span class="glyph" aria-hidden="true">\uE977</span>` : ""}${used}</b>

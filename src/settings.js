@@ -980,6 +980,7 @@ async function render() {
   for (const kind of NOTIFY_KINDS) $(`notify-${kind}`).checked = settings.notifications[kind];
   $("crash-records").checked = settings.crash_records;
   $("auto-monitoring").checked = settings.auto_connect_monitoring;
+  $("auto-monitoring-new").checked = settings.auto_connect_new_accounts;
   $("switch-desktop").checked = settings.switch_desktop;
   $("sharing-open-browser").checked = settings.sharing_open_browser;
   $("compact-flyout").checked = settings.compact_flyout;
@@ -1032,6 +1033,7 @@ $("export-diagnostics").addEventListener("click", async () => {
 });
 $("crash-records").addEventListener("change", (e) => update({ crash_records: e.target.checked }));
 $("auto-monitoring").addEventListener("change", (e) => update({ auto_connect_monitoring: e.target.checked }));
+$("auto-monitoring-new").addEventListener("change", (e) => update({ auto_connect_new_accounts: e.target.checked }));
 $("switch-desktop").addEventListener("change", (e) => update({ switch_desktop: e.target.checked }));
 $("sharing-open-browser").addEventListener("change", (e) => update({ sharing_open_browser: e.target.checked }));
 $("wsl-accounts").addEventListener("change", (e) => update({ wsl_accounts: e.target.value }));

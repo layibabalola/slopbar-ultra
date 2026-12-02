@@ -2,6 +2,9 @@
 //! one in use for a few minutes, start the same sign-in as Settings' Connect monitoring. While an
 //! account is in use its usage is read with the CLI's own token, so this is the moment the user's
 //! browser is most likely signed in to it; after a switch away it would go dark.
+//!
+//! An account new to this machine (signed in here for the first time, by SlopBar or by the CLI
+//! in a terminal) starts it at once instead, in use or not: the browser was just signed in to it.
 use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Duration, Utc};
@@ -49,6 +52,14 @@ pub struct Saved {
     /// until the user connects them by hand.
     #[serde(default)]
     pub declined: HashSet<String>,
+    /// Every account seen on this machine. `None` until the first snapshot that lists any, which
+    /// seeds it: the accounts already here then are not new.
+    #[serde(default)]
+    pub known: Option<HashSet<String>>,
+    /// Accounts new to this machine, without monitoring, whose automatic sign-in has not started
+    /// yet. One attempt each; after that only the in-use trigger applies.
+    #[serde(default)]
+    pub fresh: HashSet<String>,
 }
 
 /// The trigger's state: `saved` plus, in memory only, since when each unmonitored account has
@@ -59,12 +70,16 @@ pub struct Tracker {
     since: HashMap<String, DateTime<Utc>>,
     /// The account whose automatic sign-in is running; one at a time across providers.
     running: Option<String>,
+    /// `saved` changed in `decide` and is not written yet (see `take_changed`).
+    changed: bool,
 }
 
 /// Everything outside the snapshot that can hold a sign-in back.
 pub struct Guards<'a> {
-    /// Settings: Connect monitoring automatically.
+    /// Settings: Connect monitoring automatically (for the account in use).
     pub enabled: bool,
+    /// Settings: Connect monitoring for accounts new to this machine.
+    pub new_accounts: bool,
     /// A fullscreen app (video, game, presentation) is in front: wait rather than pop a window.
     pub fullscreen: bool,
     /// Accounts with a connect, disconnect or removal in progress (`monitoring::Operations`).
@@ -89,18 +104,20 @@ impl Tracker {
     /// sign-in. On `Start` the account counts as running until `finished` is called.
     pub fn decide(&mut self, accounts: &[Seen], guards: &Guards, now: DateTime<Utc>) -> Decision {
         self.saved.backoff.retain(|_, until| *until > now);
+        self.note_new(accounts);
         let waiting: HashSet<String> = accounts.iter().filter(|a| a.active && !a.connected).map(Seen::key).collect();
         self.since.retain(|key, _| waiting.contains(key));
         for key in &waiting {
             self.since.entry(key.clone()).or_insert(now);
         }
-        if !guards.enabled || self.running.is_some() {
+        if !(guards.enabled || guards.new_accounts) || self.running.is_some() {
             return Decision::Nothing;
         }
         let due = accounts.iter().find(|a| {
             let key = a.key();
-            a.active && !a.connected && !a.token_only()
-                && self.since.get(&key).is_some_and(|since| now - *since >= ACTIVE_FOR)
+            let new = guards.new_accounts && self.saved.fresh.contains(&key);
+            let in_use = guards.enabled && a.active && self.since.get(&key).is_some_and(|since| now - *since >= ACTIVE_FOR);
+            !a.connected && !a.token_only() && (new || in_use)
                 && !self.saved.backoff.contains_key(&key)
                 && !self.saved.declined.contains(&key)
                 && !(guards.busy)(&key)
@@ -110,7 +127,38 @@ impl Tracker {
             return Decision::Deferred;
         }
         self.running = Some(due.key());
+        self.changed |= self.saved.fresh.remove(&due.key());
         Decision::Start { provider: due.provider, id: due.id.clone() }
+    }
+
+    /// Records accounts not seen here before; the unmonitored ones become `fresh`. Accounts that
+    /// left, or got monitoring some other way, are no longer waiting for one.
+    fn note_new(&mut self, accounts: &[Seen]) {
+        match &mut self.saved.known {
+            Some(known) => {
+                for a in accounts {
+                    if known.insert(a.key()) {
+                        self.changed = true;
+                        if !a.connected && !a.token_only() {
+                            self.saved.fresh.insert(a.key());
+                        }
+                    }
+                }
+            }
+            None if !accounts.is_empty() => {
+                self.saved.known = Some(accounts.iter().map(Seen::key).collect());
+                self.changed = true;
+            }
+            None => {}
+        }
+        let before = self.saved.fresh.len();
+        self.saved.fresh.retain(|key| accounts.iter().any(|a| a.key() == *key && !a.connected));
+        self.changed |= self.saved.fresh.len() != before;
+    }
+
+    /// Whether `decide` changed `saved` since the last call, so it should be written.
+    pub fn take_changed(&mut self) -> bool {
+        std::mem::take(&mut self.changed)
     }
 
     /// The automatic sign-in for `key` ended. Anything but success backs off for a day. Returns
@@ -136,6 +184,7 @@ impl Tracker {
             self.saved.declined.remove(key) || backoff
         } else {
             self.since.remove(key);
+            self.saved.fresh.remove(key);
             self.saved.declined.insert(key.to_string())
         }
     }
@@ -177,7 +226,11 @@ mod tests {
     const IDLE: &dyn Fn(&str) -> bool = &|_| false;
 
     fn guards(enabled: bool, fullscreen: bool) -> Guards<'static> {
-        Guards { enabled, fullscreen, busy: IDLE }
+        Guards { enabled, new_accounts: false, fullscreen, busy: IDLE }
+    }
+
+    fn new_only() -> Guards<'static> {
+        Guards { enabled: false, new_accounts: true, fullscreen: false, busy: IDLE }
     }
 
     fn start(id: &str) -> Decision {
@@ -240,8 +293,8 @@ mod tests {
         let mut t = Tracker::default();
         let list = [seen(Provider::Claude, "a", true, false)];
         let busy: &dyn Fn(&str) -> bool = &|key| key == "Claude:a";
-        t.decide(&list, &Guards { enabled: true, fullscreen: false, busy }, at(0));
-        assert_eq!(t.decide(&list, &Guards { enabled: true, fullscreen: false, busy }, at(5)), Decision::Nothing);
+        t.decide(&list, &Guards { enabled: true, new_accounts: false, fullscreen: false, busy }, at(0));
+        assert_eq!(t.decide(&list, &Guards { enabled: true, new_accounts: false, fullscreen: false, busy }, at(5)), Decision::Nothing);
     }
 
     #[test]
@@ -293,5 +346,62 @@ mod tests {
         assert_eq!(t.decide(&list, &guards(true, false), at(30)), Decision::Nothing);
         assert!(t.manual("Claude:a", true));
         assert_eq!(t.decide(&list, &guards(true, false), at(31)), start("a"));
+    }
+
+    #[test]
+    fn an_account_new_to_this_machine_starts_at_once_in_use_or_not() {
+        let mut t = Tracker::default();
+        let here = [seen(Provider::Claude, "old", false, false)];
+        assert_eq!(t.decide(&here, &new_only(), at(0)), Decision::Nothing, "the first snapshot seeds what was already here");
+        assert!(t.take_changed() && !t.take_changed());
+        let added = [seen(Provider::Claude, "old", false, false), seen(Provider::Claude, "new", false, false)];
+        assert_eq!(t.decide(&added, &new_only(), at(1)), start("new"));
+        assert!(t.take_changed(), "known and fresh are saved");
+        assert!(t.saved.fresh.is_empty(), "one attempt only");
+        assert!(t.finished("Claude:new", false, at(2)));
+        assert_eq!(t.decide(&added, &new_only(), at(3)), Decision::Nothing, "a failed attempt is not repeated as new");
+    }
+
+    #[test]
+    fn new_accounts_follow_their_own_setting() {
+        let mut t = Tracker::default();
+        t.decide(&[seen(Provider::Claude, "old", false, true)], &guards(true, false), at(0));
+        let added = [seen(Provider::Claude, "old", false, true), seen(Provider::Claude, "new", false, false)];
+        assert_eq!(t.decide(&added, &guards(true, false), at(1)), Decision::Nothing, "off: waits for 3 minutes in use");
+        assert_eq!(t.decide(&added, &new_only(), at(2)), start("new"), "still fresh once turned on");
+    }
+
+    #[test]
+    fn new_accounts_already_monitored_or_token_only_are_left_alone() {
+        let mut t = Tracker::default();
+        t.decide(&[seen(Provider::Claude, "old", false, true)], &new_only(), at(0));
+        let added = [seen(Provider::Claude, "old", false, true), seen(Provider::Claude, "linked", false, true), seen(Provider::Codex, "token:x", false, false)];
+        assert_eq!(t.decide(&added, &new_only(), at(1)), Decision::Nothing);
+        assert!(t.saved.fresh.is_empty());
+    }
+
+    #[test]
+    fn an_empty_first_snapshot_seeds_nothing() {
+        let mut t = Tracker::default();
+        t.decide(&[], &new_only(), at(0));
+        assert!(t.saved.known.is_none());
+        assert_eq!(t.decide(&[seen(Provider::Claude, "a", false, false)], &new_only(), at(1)), Decision::Nothing, "accounts listed at the first real snapshot were here already");
+    }
+
+    #[test]
+    fn new_accounts_wait_out_fullscreen_and_a_disconnect() {
+        let mut t = Tracker::default();
+        t.decide(&[seen(Provider::Claude, "old", false, true)], &new_only(), at(0));
+        let added = [seen(Provider::Claude, "old", false, true), seen(Provider::Claude, "new", false, false)];
+        let full = Guards { fullscreen: true, ..new_only() };
+        assert_eq!(t.decide(&added, &full, at(1)), Decision::Deferred);
+        assert!(t.manual("Claude:new", false));
+        assert_eq!(t.decide(&added, &new_only(), at(2)), Decision::Nothing, "disconnected by hand");
+    }
+
+    #[test]
+    fn older_saved_files_load_unseeded() {
+        let saved: Saved = serde_json::from_str(r#"{"version":1,"backoff":{},"declined":[]}"#).unwrap();
+        assert!(saved.known.is_none() && saved.fresh.is_empty());
     }
 }
