@@ -861,6 +861,12 @@ fn gemini_oauth_page_and_antigravity_email_matching_work_for_fleet_relay() {
         Keep::Yes,
         "remote Antigravity slot matches known Gemini OAuth account by verified email"
     );
+    let offer_no_own = Offer { machine: offer.machine.clone(), plan: vec![], own: OwnReadings { claude: false, codex: false, gemini: false, rotate: vec![] }, in_use: vec![] };
+    assert_eq!(
+        keep(&step("antigravity:someone@example.invalid", Some("someone@example.invalid")), &offer_no_own, &known, |_, _| true, true),
+        Keep::Yes,
+        "remote Gemini monitoring Connect is kept even when shared readings would cover it"
+    );
     assert_eq!(
         keep(&step("antigravity:other@example.invalid", Some("other@example.invalid")), &offer, &known, |_, _| true, true),
         Keep::Unknown,

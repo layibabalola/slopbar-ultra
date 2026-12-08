@@ -506,7 +506,10 @@ pub fn keep(step: &crate::bulk::Step, offer: &Offer, known: &[(Provider, String,
     if !known_match {
         return Keep::Unknown;
     }
-    if step.kind == crate::bulk::Kind::Connect && shares_with_it && reads_here(provider, id) && !offer.own.uses(provider, id) {
+    // Gemini monitoring tokens do not expire every 30 days like Claude's and authenticate in fast
+    // simultaneous waves across the fleet, so keep every fleet machine's Gemini Connect step
+    // instead of skipping peers as covered by shared readings.
+    if step.kind == crate::bulk::Kind::Connect && provider != Provider::Gemini && shares_with_it && reads_here(provider, id) && !offer.own.uses(provider, id) {
         return Keep::Covered;
     }
     Keep::Yes
