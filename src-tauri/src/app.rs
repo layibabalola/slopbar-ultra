@@ -6461,12 +6461,29 @@ pub fn run() {
         ])
         .setup(|app| {
             app.state::<AppState>().diagnostics.start();
-            // Background preflight: ensure @google/gemini-cli is installed when Gemini is enabled
-            // so Gemini loopback OAuth never blocks RelayStart waiting on npm install.
+            // Background preflight: ensure @google/gemini-cli (and agy CLI when Antigravity Desktop
+            // is signed in) are installed independently so Gemini auth and Antigravity usage work
+            // on every machine without blocking startup or each other.
             if app.state::<AppState>().settings.lock().unwrap().providers.gemini {
                 tauri::async_runtime::spawn(async {
                     tokio::time::sleep(Duration::from_secs(5)).await;
                     let _ = tauri::async_runtime::spawn_blocking(crate::cli::ensure_gemini_cli).await;
+                });
+                let h_agy = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    let had = crate::cli::find_antigravity().is_some();
+                    if !had && tauri::async_runtime::spawn_blocking(crate::cli::ensure_antigravity_cli).await.unwrap_or(false) {
+                        {
+                            let state = h_agy.state::<AppState>();
+                            let mut cache = state.usage_cache.lock().unwrap();
+                            let keys: Vec<String> = cache.keys().filter(|k| k.starts_with("Gemini:")).cloned().collect();
+                            for k in keys {
+                                providers::retry_now(&mut cache, &k);
+                            }
+                        }
+                        refresh_soon(&h_agy);
+                    }
                 });
             }
             // Old diagnostics exports and window captures would otherwise pile up for ever.

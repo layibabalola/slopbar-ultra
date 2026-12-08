@@ -199,6 +199,7 @@ pub fn find_antigravity_in(places: &Places) -> Option<PathBuf> {
     let first = places.home.as_ref().map(|h| h.join(".gemini").join("bin"));
     let extra = [
         places.local.as_ref().map(|l| l.join("agy").join("bin")),
+        places.local.as_ref().map(|l| l.join("Microsoft").join("WinGet").join("Links")),
         places.home.as_ref().map(|h| h.join(".local").join("bin")),
         places.roaming.as_ref().map(|r| r.join("npm")),
     ];
@@ -419,6 +420,64 @@ pub fn ensure_gemini_cli() -> bool {
         }
     }
     gemini_oauth_client().1.is_some()
+}
+
+/// Ensures the Antigravity CLI (`agy`) is installed on Windows machines where Antigravity Desktop
+/// is signed in, running `winget install --id Google.AntigravityCLI` silently once in the background.
+pub fn ensure_antigravity_cli() -> bool {
+    if find_antigravity().is_some() {
+        return true;
+    }
+    if crate::desktop_apps::read_antigravity_email().is_none() {
+        return false;
+    }
+    static INSTALL_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    let _guard = INSTALL_LOCK.get_or_init(|| std::sync::Mutex::new(())).lock().unwrap_or_else(|e| e.into_inner());
+    if find_antigravity().is_some() {
+        return true;
+    }
+    let places = Places::current();
+    let winget = places
+        .local
+        .as_ref()
+        .map(|l| l.join("Microsoft").join("WindowsApps").join("winget.exe"))
+        .filter(|p| std::fs::symlink_metadata(p).is_ok_and(|m| !m.is_dir()))
+        .or_else(|| {
+            places.path.iter().find_map(|d| in_dir(d, "winget", &places.pathext))
+        });
+    let Some(winget) = winget else {
+        return false;
+    };
+    let mut cmd = crate::sources::command(&winget.to_string_lossy());
+    cmd.args([
+        "install",
+        "--id",
+        "Google.AntigravityCLI",
+        "-e",
+        "--silent",
+        "--accept-package-agreements",
+        "--accept-source-agreements",
+    ])
+    .stdin(std::process::Stdio::null())
+    .stdout(std::process::Stdio::null())
+    .stderr(std::process::Stdio::null());
+    if let Ok((mut child, _tree)) = crate::login::ProcessTree::spawn(&mut cmd, false) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                }
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
+            }
+        }
+    }
+    find_antigravity().is_some()
 }
 
 fn launch_in(provider: Provider, places: &Places, extra_ca: bool) -> Launch {

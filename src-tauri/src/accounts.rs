@@ -310,8 +310,9 @@ pub fn read_login(provider: Provider, source: &Source, known: &[Slot]) -> Option
                 return gemini_slot(creds, accounts);
             }
             // When Gemini CLI's oauth_creds.json is absent on the default Windows home, discover
-            // the signed-in Antigravity account if `agy` CLI and Antigravity Desktop are present.
-            if source.distro.is_none() && source.gemini_dir.is_none() && crate::cli::find_antigravity().is_some() {
+            // the signed-in Antigravity Desktop account even if `agy` CLI is not yet installed
+            // (shared roster readings and background `agy` install can still populate live usage).
+            if source.distro.is_none() && source.gemini_dir.is_none() {
                 if let Some(email) = crate::desktop_apps::read_antigravity_email() {
                     // Never shadow or overwrite an existing Gemini CLI OAuth slot for the same email.
                     if !known.iter().any(|s| {
