@@ -277,16 +277,29 @@ pub async fn fetch(
     Ok(GeminiUsage { windows, billing })
 }
 
-/// Fetches Gemini quota from the local Antigravity CLI (`agy usage --json`).
+/// Fetches Gemini quota from the local Antigravity CLI (`agy usage --json`, falling back to
+/// `agy -p /usage --output-format json` for older `agy` releases such as 1.5.20).
 pub async fn fetch_antigravity(observe: &super::evidence::Observer<'_>) -> Result<GeminiUsage, String> {
     let Some(exe) = crate::cli::find_antigravity() else {
         return Err("CLI not found".into());
     };
     let out = tokio::task::spawn_blocking(move || {
-        let mut cmd = crate::sources::command(&exe.to_string_lossy());
-        cmd.args(["usage", "--json"])
-            .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
-        crate::sources::output_within(&mut cmd, std::time::Duration::from_secs(15))
+        let run = |args: &[&str]| {
+            let mut cmd = crate::sources::command(&exe.to_string_lossy());
+            cmd.args(args)
+                .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
+            crate::sources::output_within(&mut cmd, std::time::Duration::from_secs(15))
+        };
+        let first = run(&["usage", "--json"]);
+        if first.as_ref().is_some_and(|o| o.status.success()) {
+            return first;
+        }
+        // Older `agy` releases (e.g. WinGet 1.5.20) reject bare `usage` with exit code 2
+        // and require `-p /usage --output-format json`.
+        match run(&["-p", "/usage", "--output-format", "json"]) {
+            Some(o) if o.status.success() => Some(o),
+            other => first.or(other),
+        }
     })
     .await
     .map_err(|_| {

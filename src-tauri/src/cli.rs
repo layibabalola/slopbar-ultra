@@ -194,14 +194,16 @@ pub fn find_antigravity() -> Option<PathBuf> {
 }
 
 pub fn find_antigravity_in(places: &Places) -> Option<PathBuf> {
+    // Antigravity itself keeps %USERPROFILE%\.gemini\bin\agy.exe updated (supporting `agy usage --json`),
+    // while package-manager installs on PATH (such as WinGet) can lag behind. Check ~/.gemini/bin first.
+    let first = places.home.as_ref().map(|h| h.join(".gemini").join("bin"));
     let extra = [
-        places.home.as_ref().map(|h| h.join(".gemini").join("bin")),
         places.local.as_ref().map(|l| l.join("agy").join("bin")),
         places.home.as_ref().map(|h| h.join(".local").join("bin")),
         places.roaming.as_ref().map(|r| r.join("npm")),
     ];
     let mut seen = HashSet::new();
-    for dir in places.path.iter().cloned().chain(extra.into_iter().flatten()) {
+    for dir in first.into_iter().chain(places.path.iter().cloned()).chain(extra.into_iter().flatten()) {
         if !seen.insert(key(&dir)) || !carriable(&dir) || !dir.is_dir() {
             continue;
         }
@@ -214,12 +216,14 @@ pub fn find_antigravity_in(places: &Places) -> Option<PathBuf> {
     None
 }
 
+/// Official `@google/gemini-cli` installed-app OAuth client ID.
+pub(crate) const DEFAULT_GEMINI_CLIENT_ID: &str = "681255809395-oo8ft2oprdrnp9e3aqf6av3hmdib135j.apps.googleusercontent.com";
+
 /// Extracts Google's installed-app OAuth client ID and optional client secret from the locally
 /// installed `@google/gemini-cli` package (or `GEMINI_OAUTH_CLIENT_ID` / `GEMINI_OAUTH_CLIENT_SECRET`
 /// env vars) so monitoring can renew independent Gemini CLI OAuth sessions without embedding client
 /// secrets in source control.
 pub fn gemini_oauth_client() -> (String, Option<String>) {
-    const DEFAULT_CLIENT_ID: &str = "681255809395-oo8ft2oprdrnp9e3aqf6av3hmdib135j.apps.googleusercontent.com";
     let env_id = std::env::var("GEMINI_OAUTH_CLIENT_ID").ok().filter(|s| !s.trim().is_empty());
     let env_secret = std::env::var("GEMINI_OAUTH_CLIENT_SECRET").ok().filter(|s| !s.trim().is_empty());
     if let (Some(id), Some(secret)) = (&env_id, &env_secret) {
@@ -229,7 +233,7 @@ pub fn gemini_oauth_client() -> (String, Option<String>) {
     let extracted = extract_gemini_oauth_from_places(&places);
     let id = env_id
         .or_else(|| extracted.as_ref().map(|(id, _)| id.clone()))
-        .unwrap_or_else(|| DEFAULT_CLIENT_ID.to_string());
+        .unwrap_or_else(|| DEFAULT_GEMINI_CLIENT_ID.to_string());
     let secret = env_secret.or_else(|| extracted.and_then(|(_, s)| s));
     (id, secret)
 }
