@@ -813,3 +813,57 @@ fn a_sittings_computers_are_told_apart_by_id_with_their_emails() {
         ("id-2", "DESK", Some("id-2-host"), 1, vec!["A@example.invalid"], 0),
     ], "two computers with one name stay two, each with its host; an email once per computer; one with none is counted");
 }
+
+#[test]
+fn gemini_oauth_page_and_antigravity_email_matching_work_for_fleet_relay() {
+    let client = GEMINI_CLI.client;
+    let gemini = format!(
+        "https://accounts.google.com/o/oauth2/v2/auth?client_id={client}&redirect_uri=http%3A%2F%2F127.0.0.1%3A45678%2Foauth2callback&response_type=code&scope=openid+email&access_type=offline&prompt=consent&code_challenge=abc&code_challenge_method=S256&state=xyz&login_hint=someone%40example.invalid"
+    );
+    assert_eq!(
+        check_page(&gemini, Provider::Gemini, Some(EMAIL)),
+        Ok(Page { port: 45678, localhost: false }),
+        "Gemini OAuth2+PKCE page with prompt=consent and matching login_hint is accepted for relay"
+    );
+    assert_eq!(
+        check_page(&gemini.replace("prompt=consent", "prompt=select_account"), Provider::Gemini, Some(EMAIL)).map(|p| p.port),
+        Ok(45678)
+    );
+    assert_eq!(
+        check_page(&gemini.replace("prompt=consent", "prompt=none"), Provider::Gemini, Some(EMAIL)),
+        Err("relay_page_unexpected"),
+        "prompt=none is always rejected even for Gemini"
+    );
+    assert_eq!(
+        check_page(&gemini.replace(client, "other-client.apps.googleusercontent.com"), Provider::Gemini, Some(EMAIL)),
+        Err("relay_page_unexpected"),
+        "unexpected client_id is rejected"
+    );
+    assert_eq!(
+        check_page(&gemini.replace("someone%40example.invalid", "other%40example.invalid"), Provider::Gemini, Some(EMAIL)),
+        Err("relay_page_unexpected"),
+        "mismatched login_hint is rejected"
+    );
+
+    // Antigravity-discovered remote slots (`antigravity:<email>`) match known Gemini OAuth accounts
+    // with the same email so fleet auth and monitoring connect cleanly across desktop/CLI machines.
+    let machine = crate::bulk::Machine { id: "id-desk".into(), name: "DESK".into(), host: "desk".into() };
+    let offer = Offer { machine, plan: vec![], own: OwnReadings { claude: false, codex: false, gemini: true, rotate: vec![] }, in_use: vec![] };
+    let known = vec![(Provider::Gemini, "gemini-sub-123".to_string(), Some("Someone@example.invalid".to_string()))];
+    let step = |id: &str, email: Option<&str>| crate::bulk::Step {
+        kind: crate::bulk::Kind::Connect,
+        target: crate::bulk::Target { provider: Provider::Gemini, id: id.into(), account: email.map(Into::into), ended: None },
+        email: email.map(Into::into),
+        machine: None,
+    };
+    assert_eq!(
+        keep(&step("antigravity:someone@example.invalid", Some("someone@example.invalid")), &offer, &known, |_, _| true, true),
+        Keep::Yes,
+        "remote Antigravity slot matches known Gemini OAuth account by verified email"
+    );
+    assert_eq!(
+        keep(&step("antigravity:other@example.invalid", Some("other@example.invalid")), &offer, &known, |_, _| true, true),
+        Keep::Unknown,
+        "remote Antigravity slot with an unknown email is never relayed"
+    );
+}

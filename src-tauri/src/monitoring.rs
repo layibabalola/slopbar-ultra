@@ -436,10 +436,7 @@ impl Monitor {
         cli_slots: &[Slot],
         revoke: &impl Revoke,
     ) -> Result<(), String> {
-        if expected.provider != login.provider
-            || expected.id != login.id
-            || login.id.starts_with("token:")
-        {
+        if !Slot::same_account(expected.provider, &expected.id, expected.email.as_deref(), login) {
             return Err("monitor_wrong_account".into());
         }
         let refresh = refresh_token(login)
@@ -458,8 +455,8 @@ impl Monitor {
         }
         let session = Session {
             version: 1,
-            provider: login.provider,
-            id: login.id.clone(),
+            provider: expected.provider,
+            id: expected.id.clone(),
             access_token: access,
             refresh_token: refresh.to_string(),
             account_id,

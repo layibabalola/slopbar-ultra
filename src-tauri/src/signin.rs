@@ -621,7 +621,7 @@ pub fn allowed_url(url: &str) -> bool {
     }
     let Some(host) = url.host_str() else { return false };
     let host = host.to_ascii_lowercase();
-    ["claude.ai", "claude.com", "anthropic.com", "openai.com", "chatgpt.com"]
+    ["claude.ai", "claude.com", "anthropic.com", "openai.com", "chatgpt.com", "accounts.google.com"]
         .iter()
         .any(|d| host == *d || host.ends_with(&format!(".{d}")))
 }
@@ -729,6 +729,30 @@ pub fn open(url: &str, target: &Target) -> Result<(), String> {
         let _ = std::fs::write(dir.join(OPENED), millis(std::time::SystemTime::now()).to_string());
     }
     Ok(())
+}
+
+/// Opens a verified provider sign-in URL in the system's default browser (when the user chose
+/// `Window::System`).
+pub fn open_default(url: &str) -> Result<(), String> {
+    if !allowed_url(url) {
+        return Err("signin_url_rejected".into());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        std::process::Command::new("rundll32.exe")
+            .args(["url.dll,FileProtocolHandler", url])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map(|_| ())
+            .map_err(|_| "signin_browser_missing".to_string())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = url;
+        Err("signin_browser_missing".into())
+    }
 }
 
 /// The environment that makes a Claude sign-in open its page in `target`: `BROWSER` names this
@@ -1164,7 +1188,8 @@ mod tests {
     #[test]
     fn only_provider_pages_over_https_are_opened() {
         for ok in ["https://claude.ai/oauth/authorize?x=1", "https://claude.com/cai/oauth/authorize", "https://platform.claude.com/oauth/authorize",
-            "https://auth.openai.com/oauth/authorize?redirect_uri=http%3A%2F%2F127.0.0.1%3A1455"] {
+            "https://auth.openai.com/oauth/authorize?redirect_uri=http%3A%2F%2F127.0.0.1%3A1455",
+            "https://accounts.google.com/o/oauth2/v2/auth?response_type=code&client_id=test"] {
             assert!(allowed_url(ok), "{ok}");
         }
         for bad in ["http://claude.ai/oauth", "https://claude.ai.example.invalid/", "https://evilclaude.ai/", "file:///C:/x", "https://u:p@claude.ai/",

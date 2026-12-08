@@ -65,6 +65,42 @@ pub struct Slot {
 }
 
 impl Slot {
+    /// Whether `login` authenticates the same account as `(expected_provider, expected_id,
+    /// expected_email)`. Exact id match for Claude and Codex; for Gemini, also matches when an
+    /// Antigravity-discovered slot (`antigravity:<email>`) is authenticated via Google OAuth
+    /// returning the verified Google `sub` for that same email.
+    pub fn same_account(provider: Provider, expected_id: &str, expected_email: Option<&str>, login: &Slot) -> bool {
+        if login.provider != provider || login.id.starts_with("token:") {
+            return false;
+        }
+        if login.id == expected_id {
+            return true;
+        }
+        if provider == Provider::Gemini && expected_id.starts_with("antigravity:") {
+            if let (Some(exp), Some(got)) = (expected_email, login.email.as_deref()) {
+                return !exp.trim().is_empty() && exp.trim().eq_ignore_ascii_case(got.trim());
+            }
+        }
+        false
+    }
+
+    /// Finds the saved slot matching `(provider, id)`, or for an Antigravity-discovered Gemini
+    /// account (`antigravity:<email>`), the OAuth slot for that same email if it has since signed in.
+    pub fn find_slot<'a>(slots: &'a [Slot], provider: Provider, id: &str, email: Option<&str>) -> Option<&'a Slot> {
+        slots
+            .iter()
+            .find(|s| s.provider == provider && s.id == id)
+            .or_else(|| {
+                (provider == Provider::Gemini && id.starts_with("antigravity:")).then(|| {
+                    let email = email.or_else(|| id.strip_prefix("antigravity:"))?.trim();
+                    slots.iter().find(|s| {
+                        s.provider == Provider::Gemini
+                            && s.email.as_deref().is_some_and(|e| e.trim().eq_ignore_ascii_case(email))
+                    })
+                })?
+            })
+    }
+
     /// Whether this Gemini slot is backed by Antigravity's OS keyring (polled via `agy usage --json`)
     /// rather than a Gemini CLI `oauth_creds.json` file.
     pub fn is_antigravity(&self) -> bool {
@@ -1037,6 +1073,67 @@ pub struct LoginOptions {
 /// imports the account once the sign-in finishes. The current login is never touched.
 pub fn start_login_observed(provider: Provider, sources: &[Source], diagnostics: Option<crate::diagnostics::Context>, options: LoginOptions) -> Result<LoginJob, String> {
     use crate::diagnostics::LoginStage;
+    // Gemini on Windows uses our in-process loopback OAuth2 + PKCE flow (`gemini_signin`), which
+    // works both locally (in the email's browser profile) and headlessly across fleet computers
+    // over SSH (`Target::Relay`) even when only Antigravity is installed without `gemini` on PATH.
+    if provider == Provider::Gemini {
+        if let Some(native_src) = sources.iter().find(|s| s.distro.is_none()).cloned() {
+            if let Some(d) = &diagnostics { d.login(LoginStage::CliDiscovery, true, false, None, 0); }
+            let name = login_dir_name();
+            let dir = native_src.home.join(&name);
+            let made = std::fs::create_dir(&dir);
+            if let Some(d) = &diagnostics { d.login(LoginStage::Directory, made.is_ok(), false, None, 0); }
+            made.map_err(|_| "monitor_storage".to_string())?;
+            let prepared = std::fs::create_dir_all(dir.join(".gemini")).is_ok()
+                && write_json(&dir.join(".gemini").join("settings.json"), &json!({ "security": { "auth": { "selectedType": "oauth-personal" } } })).is_ok()
+                && crate::login::prepare(&dir, provider, crate::login::action(provider, false)).is_ok();
+            if let Some(d) = &diagnostics { d.login(LoginStage::Prepare, prepared, false, None, 0); }
+            if !prepared {
+                let _ = std::fs::remove_dir_all(&dir);
+                return Err("monitor_storage".into());
+            }
+            let target = options.target.clone();
+            let started = crate::gemini_signin::start(&dir, options.email.as_deref(), |url| match &target {
+                Some(t) => crate::signin::open(url, t),
+                None => crate::signin::open_default(url),
+            });
+            match started {
+                Ok(gemini) => {
+                    if let Some(d) = &diagnostics { d.login(LoginStage::ProcessStart, true, false, None, 0); }
+                    let native = format!("{}/{name}", native_src.native_home);
+                    let login = Source {
+                        label: native_src.label.clone(),
+                        home: dir.clone(),
+                        claude_dir: Some(dir.clone()),
+                        codex_dir: Some(dir.clone()),
+                        gemini_dir: Some(dir.join(".gemini")),
+                        distro: None,
+                        native_home: native_src.native_home.clone(),
+                    };
+                    return Ok(LoginJob {
+                        provider,
+                        source: login,
+                        dir,
+                        native,
+                        started: Instant::now(),
+                        child: None,
+                        tree: None,
+                        rpc: None,
+                        gemini: Some(gemini),
+                        again: None,
+                        diagnostics,
+                        finished: false,
+                        opens_in: target,
+                    });
+                }
+                Err(e) => {
+                    if let Some(d) = &diagnostics { d.login(LoginStage::ProcessStart, false, false, None, 0); }
+                    let _ = std::fs::remove_dir_all(&dir);
+                    return Err(e);
+                }
+            }
+        }
+    }
     let source = login_source(provider, sources);
     if let Some(d) = &diagnostics { d.login(LoginStage::CliDiscovery, source.is_some(), source.is_some_and(|s| s.distro.is_some()), None, 0); }
     let source = source.ok_or("CLI not found")?.clone();
@@ -1103,7 +1200,7 @@ pub fn start_login_observed(provider: Provider, sources: &[Source], diagnostics:
         // falls back to `codex login` and the default browser.
         if let Ok((child, tree, rpc)) = start_codex_app(&source, &dir, &native, target) {
             if let Some(d) = &diagnostics { d.login(LoginStage::ProcessStart, true, false, None, 0); }
-            return Ok(LoginJob { provider, source: login, dir, native, started: Instant::now(), child, tree: Some(tree), rpc: Some(rpc), again: None, diagnostics, finished: false,
+            return Ok(LoginJob { provider, source: login, dir, native, started: Instant::now(), child: Some(child), tree: Some(tree), rpc: Some(rpc), gemini: None, again: None, diagnostics, finished: false,
                 opens_in: Some(target.clone()) });
         }
         // `codex login` would open this computer's own browser, where nobody completes it.
@@ -1141,7 +1238,7 @@ pub fn start_login_observed(provider: Provider, sources: &[Source], diagnostics:
     let opens_in = start.env.as_ref().and(target);
     // Only a page handed to SlopBar (`BROWSER`) can be refused and the CLI started again.
     let again = start.env.is_some().then_some(start);
-    Ok(LoginJob { provider, source: login, dir, native, started: Instant::now(), child, tree: Some(tree), rpc: None, again, diagnostics, finished: false, opens_in })
+    Ok(LoginJob { provider, source: login, dir, native, started: Instant::now(), child: Some(child), tree: Some(tree), rpc: None, gemini: None, again, diagnostics, finished: false, opens_in })
 }
 
 /// A new sign-in folder's name, `.slopbar-login-<process>-<millis>-<n>`: startup cleanup knows it
@@ -1220,10 +1317,12 @@ pub struct LoginJob {
     /// A Codex sign-in through the app server (see `codex_signin`): it says when the user is done
     /// instead of exiting.
     rpc: Option<crate::codex_signin::Started>,
+    /// A Gemini sign-in through our loopback OAuth2 + PKCE listener (see `gemini_signin`).
+    gemini: Option<crate::gemini_signin::Started>,
     /// How to start the CLI again when its page named a port browsers refuse (see `CliStart`).
     again: Option<CliStart>,
     native: String,
-    child: std::process::Child,
+    child: Option<std::process::Child>,
     provider: Provider,
     source: Source,
     dir: PathBuf,
@@ -1280,18 +1379,28 @@ impl LoginJob {
                 self.record_login(LoginStage::Credentials, slot.is_some(), None);
                 break slot.ok_or(FAILED);
             }
+            if let Some(gemini) = &self.gemini {
+                match gemini.done.try_recv() {
+                    Ok(true) => self.record_login(LoginStage::ProcessExit, true, None),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => continue,
+                    _ => { self.record_login(LoginStage::ProcessExit, false, None); break Err(FAILED); }
+                }
+                let slot = read_login(self.provider, &self.source, &[]);
+                self.record_login(LoginStage::Credentials, slot.is_some(), None);
+                break slot.ok_or(FAILED);
+            }
             // Its page named a callback port browsers refuse, so it was not opened: the CLI starts
             // again and listens on another port. (One that finished meanwhile is read as usual.)
-            if self.page_refused() && !matches!(self.child.try_wait(), Ok(Some(status)) if status.success()) {
+            if self.page_refused() && !matches!(self.child.as_mut().and_then(|c| c.try_wait().ok()), Some(Some(status)) if status.success()) {
                 match self.start_again() {
                     Ok(()) => continue,
                     Err(e) => break Err(e),
                 }
             }
             // Wait for successful CLI exit, not the first partially written credential file.
-            match self.child.try_wait() {
-                Ok(Some(status)) => { self.record_login(LoginStage::ProcessExit, status.success(), status.code()); if !status.success() { break Err(FAILED); } },
-                Ok(None) => continue,
+            match self.child.as_mut().map(|c| c.try_wait()) {
+                Some(Ok(Some(status))) => { self.record_login(LoginStage::ProcessExit, status.success(), status.code()); if !status.success() { break Err(FAILED); } },
+                Some(Ok(None)) => continue,
                 _ => { self.record_login(LoginStage::ProcessExit, false, None); break Err(FAILED); },
             }
             let slot = read_login(self.provider, &self.source, &[]);
@@ -1307,10 +1416,13 @@ impl LoginJob {
             break Ok(slot);
         };
         // Close the process tree before reading/removing any remaining login state.
+        drop(self.gemini.take());
         drop(self.rpc.take());
         drop(self.tree.take());
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
         // Credentials may reach the vault, main CLI, or monitor only after a
         // durable handoff marker prevents later cleanup from logging them out.
         let result = result.and_then(|slot| {
@@ -1340,8 +1452,10 @@ impl LoginJob {
     fn start_again(&mut self) -> Result<(), &'static str> {
         // The old CLI goes first, and everything it started: its port with it.
         drop(self.tree.take());
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
         let Some(start) = self.again.as_mut() else { return Err("monitor_login_failed") };
         if start.again + 1 >= REFUSED_TRIES {
             return Err("signin_port_refused");
@@ -1365,7 +1479,7 @@ impl LoginJob {
         let started = start.spawn(&self.dir, &self.native);
         let ok = started.is_ok();
         if let Ok((child, tree)) = started {
-            self.child = child;
+            self.child = Some(child);
             self.tree = Some(tree);
         }
         self.record_login(crate::diagnostics::LoginStage::ProcessStart, ok, None);
@@ -1393,10 +1507,13 @@ fn remove_when_free(dir: PathBuf) {
 impl Drop for LoginJob {
     fn drop(&mut self) {
         if !self.finished { self.record_login(crate::diagnostics::LoginStage::Cancelled, false, None); }
+        drop(self.gemini.take());
         drop(self.rpc.take());
         drop(self.tree.take());
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
         if self.finished {
             return;
         }
@@ -1555,18 +1672,21 @@ mod login_source_tests {
         const T: &str = "accounts::login_source_tests::a_started_sign_in_says_where_its_page_really_opens (src-tauri/src/accounts.rs)";
         let code = tokens(include_str!("accounts.rs"));
         let start = function(&code, "accounts.rs", "pub fn start_login_observed(", T);
-        assert_eq!(count(start, "LoginJob {"), 2, "two ways a sign-in starts: Codex's app server, and the CLI itself\n{start}");
-        assert_eq!(count(start, "opens_in"), 3, "each says where its page opens, once\n{start}");
+        assert_eq!(count(start, "LoginJob {"), 3, "three ways a sign-in starts: Gemini in-process loopback OAuth, Codex's app server, and the CLI itself\n{start}");
+        assert_eq!(count(start, "opens_in"), 4, "each says where its page opens, once\n{start}");
         for (needle, why) in [
+            ("let started = crate::gemini_signin::start(&dir, options.email.as_deref(), |url| match &target {", "Gemini opens its page directly via SlopBar"),
+            ("return Ok(LoginJob { provider, source: login, dir, native, started: Instant::now(), child: None, tree: None, rpc: None, gemini: Some(gemini), again: None, diagnostics, finished: false, opens_in: target });",
+                "Gemini in-process OAuth hands its page to SlopBar, which opens it in the target"),
             ("let target = options.target.filter(|_| source.distro.is_none());", "a CLI in WSL is given no target"),
             ("if let Ok((child, tree, rpc)) = start_codex_app(&source, &dir, &native, target) {", "the app server's page opens in the target it says"),
-            ("return Ok(LoginJob { provider, source: login, dir, native, started: Instant::now(), child, tree: Some(tree), rpc: Some(rpc), again: None, diagnostics, finished: false, opens_in: Some(target.clone()) });",
+            ("return Ok(LoginJob { provider, source: login, dir, native, started: Instant::now(), child: Some(child), tree: Some(tree), rpc: Some(rpc), gemini: None, again: None, diagnostics, finished: false, opens_in: Some(target.clone()) });",
                 "Codex's app server hands its page to SlopBar, which opens it in the target"),
             ("if let (Provider::Claude, Some(target)) = (provider, &target) { if let Some(env) = crate::signin::claude_browser_env(target) { start.env = Some(env);",
                 "only Claude Code is given `BROWSER`: `codex login` ignores it, so its page opens in the default browser"),
             ("let opens_in = start.env.as_ref().and(target); let again = start.env.is_some().then_some(start);",
                 "the CLI itself opens its page in the target only through `BROWSER`"),
-            ("Ok(LoginJob { provider, source: login, dir, native, started: Instant::now(), child, tree: Some(tree), rpc: None, again, diagnostics, finished: false, opens_in })",
+            ("Ok(LoginJob { provider, source: login, dir, native, started: Instant::now(), child: Some(child), tree: Some(tree), rpc: None, gemini: None, again, diagnostics, finished: false, opens_in })",
                 "the CLI's start says so"),
         ] {
             assert!(has(start, needle), "{why}: {needle}\n{start}");

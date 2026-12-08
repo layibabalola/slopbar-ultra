@@ -92,10 +92,11 @@ pub fn check_page(url: &str, provider: Provider, email: Option<&str>) -> Result<
     if !cli.hosts.contains(&host.as_str()) || !cli.paths.contains(&url.path()) {
         return Err(BAD);
     }
-    let (mut redirect, mut code, mut challenge, mut method, mut state, mut client, mut hint) = (None, None, None, None, None, None, None);
+    let (mut redirect, mut code, mut challenge, mut method, mut state, mut client, mut hint, mut prompt) = (None, None, None, None, None, None, None, None);
     for (key, value) in url.query_pairs() {
         let slot = match key.as_ref() {
-            "prompt" | "request" | "request_uri" | "response_mode" => return Err(BAD),
+            "request" | "request_uri" | "response_mode" => return Err(BAD),
+            "prompt" => &mut prompt,
             "redirect_uri" => &mut redirect,
             "response_type" => &mut code,
             "code_challenge" => &mut challenge,
@@ -109,8 +110,19 @@ pub fn check_page(url: &str, provider: Provider, email: Option<&str>) -> Result<
             return Err(BAD);
         }
     }
+    // Never allow `prompt=none` (which skips consent), nor any `prompt` on Claude/Codex.
+    // Google OAuth2 requires `prompt=consent` (or `select_account`) to issue a refresh token.
+    if let Some(p) = prompt.as_deref() {
+        let ok_gemini = provider == Provider::Gemini
+            && matches!(p, "consent" | "select_account" | "consent select_account" | "select_account consent");
+        if !ok_gemini {
+            return Err(BAD);
+        }
+    }
     let filled = |v: &Option<String>| v.as_deref().is_some_and(|s| !s.is_empty());
-    if code.as_deref() != Some("code") || method.as_deref() != Some("S256") || !filled(&challenge) || !filled(&state) || client.as_deref() != Some(cli.client) {
+    let expected_client = client.as_deref() == Some(cli.client)
+        || (provider == Provider::Gemini && client.as_deref() == Some(crate::cli::gemini_oauth_client().0.as_str()));
+    if code.as_deref() != Some("code") || method.as_deref() != Some("S256") || !filled(&challenge) || !filled(&state) || !expected_client {
         return Err(BAD);
     }
     let same = |a: &str, b: &str| a.trim().eq_ignore_ascii_case(b.trim());
@@ -483,7 +495,15 @@ pub fn keep(step: &crate::bulk::Step, offer: &Offer, known: &[(Provider, String,
         (None, None) => true,
         _ => false,
     };
-    if !known.iter().any(|(p, i, e)| *p == provider && i == id && same(e)) {
+    let known_match = known.iter().any(|(p, i, e)| {
+        *p == provider
+            && same(e)
+            && (i == id
+                || (provider == Provider::Gemini
+                    && step.email.is_some()
+                    && (i.starts_with("antigravity:") || id.starts_with("antigravity:"))))
+    });
+    if !known_match {
         return Keep::Unknown;
     }
     if step.kind == crate::bulk::Kind::Connect && shares_with_it && reads_here(provider, id) && !offer.own.uses(provider, id) {

@@ -1601,3 +1601,45 @@ fn an_end_the_provider_renewed_past_gives_way_and_only_claude_s_end_is_kept() {
     assert_eq!(next_end(Provider::Codex, at(20), at(40), now()), at(40));
     assert_eq!(next_end(Provider::Codex, at(20), None, now()), None);
 }
+
+#[tokio::test]
+async fn antigravity_discovered_account_connects_independent_gemini_monitoring_by_verified_email() {
+    let dir = TempDir::new();
+    let monitor = Monitor::new(dir.0.clone());
+    let expected = Slot {
+        id: "antigravity:fleet@example.invalid".into(),
+        provider: Provider::Gemini,
+        email: Some("fleet@example.invalid".into()),
+        plan: None,
+        org: None,
+        data: json!({ "source": "antigravity" }),
+    };
+    let wrong_email = Slot {
+        id: "google-sub-999".into(),
+        provider: Provider::Gemini,
+        email: Some("other@example.invalid".into()),
+        plan: None,
+        org: None,
+        data: json!({ "oauth_creds": { "access_token": "gm-wrong-access", "refresh_token": "gm-wrong-refresh", "expiry_date": 0 } }),
+    };
+    assert_eq!(
+        monitor.connect(&expected, &wrong_email, &[]).await.unwrap_err(),
+        "monitor_wrong_account",
+        "a Google sign-in for a different email must never attach to an Antigravity slot"
+    );
+    let verified = Slot {
+        id: "google-sub-123".into(),
+        provider: Provider::Gemini,
+        email: Some("Fleet@Example.invalid".into()),
+        plan: None,
+        org: None,
+        data: json!({ "oauth_creds": { "access_token": "gm-mon-access-1", "refresh_token": "gm-mon-refresh-1", "expiry_date": 0 } }),
+    };
+    monitor.connect(&expected, &verified, &[]).await.unwrap();
+    let transport = Scripted::new([reply("gm-mon-access-2", Some("gm-mon-refresh-2"))]);
+    assert_eq!(
+        monitor.token_with(&expected, &transport, None, now()).await.unwrap().0,
+        "gm-mon-access-2",
+        "independent Gemini monitoring session is saved under the Antigravity slot id and renews cleanly"
+    );
+}

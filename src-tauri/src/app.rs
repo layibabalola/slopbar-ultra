@@ -1424,7 +1424,7 @@ async fn add_expected(app: &AppHandle, expected: &bulk::Step, opens: &Opens) -> 
     let client = http_client();
     let login = job.wait_isolated(&client).await.map_err(String::from)?;
     // The slot id names the account and, for Claude, its organization (server-verified above).
-    if login.provider != provider || login.id != id {
+    if !accounts::Slot::same_account(provider, &id, expected.email.as_deref(), &login) {
         // Never a token a stored login or monitor holds; this fresh login holds none of those.
         app.state::<AppState>().monitor.discard_unstored_login(&login, &accounts::load_slots(), &client).await;
         return Err(wrong_account(provider, expected.email.as_deref(), login.email.as_deref()));
@@ -1440,6 +1440,9 @@ async fn add_expected(app: &AppHandle, expected: &bulk::Step, opens: &Opens) -> 
     } else {
         accounts::store_login(&login).map_err(|_| "monitor_storage".to_string())?;
         forget_pending(provider, &login.id);
+        if id != login.id {
+            forget_pending(provider, &id);
+        }
         let _ = app.emit("account-added", (login.provider, login.email.clone()));
     }
     refresh_soon(app);
@@ -1554,15 +1557,25 @@ async fn relay_start(app: &AppHandle, step: String, from: String, machine: Strin
     }
     let target = bulk::Target { provider, id: id.clone(), account: email.clone(), ended: None };
     let snapshot = state.snapshot.lock().unwrap().clone();
-    let saved = tauri::async_runtime::spawn_blocking({
+    let resolved_id = tauri::async_runtime::spawn_blocking({
         let id = id.clone();
-        move || accounts::load_slots().iter().any(|s| s.provider == provider && s.id == id)
-    }).await.unwrap_or(false);
-    let active = snapshot.accounts.iter().any(|a| a.provider == provider && a.id == id && a.active);
+        let email = email.clone();
+        move || {
+            let slots = accounts::load_slots();
+            accounts::Slot::find_slot(&slots, provider, &id, email.as_deref()).map(|s| s.id.clone())
+        }
+    })
+    .await
+    .ok()
+    .flatten();
+    let saved = resolved_id.is_some();
+    let connect_id = resolved_id.unwrap_or_else(|| id.clone());
+    let active = snapshot.accounts.iter().any(|a| a.provider == provider && (a.id == id || a.id == connect_id) && a.active);
+    let connect_target = bulk::Target { id: connect_id.clone(), ..target.clone() };
     let due = match kind {
         bulk::Kind::Add => !saved && pending_accounts(&state, &snapshot).iter().any(|p| p.provider == provider && p.id == id),
-        bulk::Kind::Renew => saved && !active && cli_sign_in_due(app, &target),
-        bulk::Kind::Connect => saved && needs_monitor_sign_in(app, &target).await,
+        bulk::Kind::Renew => saved && !active && cli_sign_in_due(app, &connect_target),
+        bulk::Kind::Connect => saved && needs_monitor_sign_in(app, &connect_target).await,
     };
     if !due {
         return to_value(relay::State { step, phase: relay::Phase::Skipped, url: None, error: None, revision: relay::SLOT.revision() });
@@ -1585,9 +1598,9 @@ async fn relay_start(app: &AppHandle, step: String, from: String, machine: Strin
                 bulk::Kind::Add | bulk::Kind::Renew => add_expected(&h, &expected, &opens).await,
                 bulk::Kind::Connect => {
                     // Asked for by the user, at the other computer: a manual start, never an automatic one.
-                    let key = format!("{}:{}", provider.name(), id);
+                    let key = format!("{}:{}", provider.name(), connect_id);
                     auto_monitor_saved(&h, |t| t.manual(&key, true));
-                    match start_monitoring_login(h.clone(), provider, id.clone(), false, Some(opens.clone())).await {
+                    match start_monitoring_login(h.clone(), provider, connect_id.clone(), false, Some(opens.clone())).await {
                         // Stopping drops this future, and with it the sign-in.
                         Ok(task) => AbortOnDrop(task).await.unwrap_or_else(|_| Err("monitor_login_failed".into())).map(|()| true),
                         Err(e) => Err(e),
@@ -1635,8 +1648,11 @@ async fn start_monitoring_login(app: AppHandle, provider: Provider, id: String, 
     let operation = app.state::<AppState>().account_operations.begin(provider, &id)?;
     let sign_in = app.state::<AppState>().account_operations.begin_key(monitoring::SIGN_IN)?;
     let open = app.state::<AppState>().sign_ins.open();
-    let expected = accounts::load_slots().into_iter().find(|s| s.provider == provider && s.id == id)
+    let slots = accounts::load_slots();
+    let expected = accounts::Slot::find_slot(&slots, provider, &id, None)
+        .cloned()
         .ok_or("monitor_wrong_account")?;
+    let id = expected.id.clone();
     let key = monitoring::key(&expected);
     let started = Instant::now();
     app.state::<AppState>().diagnostics.record(Some(provider), Some(&id), diagnostics::Event::Action { action: diagnostics::Action::ConnectStarted, code: diagnostics::Code::Ok, elapsed_ms: 0 });
@@ -2037,7 +2053,180 @@ fn run_sign_ins(app: &AppHandle, groups: Vec<bulk::Group>, by_email: bool, monit
                 at: 0,
                 total,
             };
+            let mut skip_until = 0usize;
             for (in_group, step) in group.steps.iter().enumerate() {
+                if in_group < skip_until {
+                    continue;
+                }
+                // Simultaneous multi-machine wave for Gemini: when 2+ distinct computers in this
+                // email group need Gemini auth, start all of their loopback listeners and SSH
+                // tunnels together in the email's single browser profile so the user signs in to
+                // Google once and approves every machine in parallel.
+                let wave_len = bulk::gemini_wave(&group.steps, in_group);
+                if wave_len > 1 {
+                    let wave_start = position;
+                    position += wave_len;
+                    done += wave_len;
+                    if let Err(problem) = desktop_shown() {
+                        done -= wave_len;
+                        mark(wave_start, StepState::Failed, Some(problem.clone()));
+                        error = Some(problem);
+                        break 'groups;
+                    }
+                    let free = async {
+                        while h.state::<AppState>().account_operations.busy(monitoring::SIGN_IN) {
+                            tokio::time::sleep(Duration::from_millis(250)).await;
+                        }
+                    };
+                    let stopped = tokio::select! {
+                        _ = free => false,
+                        _ = stop.notified() => true,
+                    };
+                    if stopped {
+                        done -= wave_len;
+                        mark(wave_start, StepState::Failed, Some("signin_stopped".into()));
+                        error = Some("signin_stopped".into());
+                        break 'groups;
+                    }
+                    let wave_has_local = (0..wave_len).any(|o| group.steps[in_group + o].machine.is_none());
+                    let _wave_sign_in = (!wave_has_local)
+                        .then(|| h.state::<AppState>().account_operations.begin_key(monitoring::SIGN_IN).ok())
+                        .flatten();
+                    let session = email_window.relayed(|| email_profile(group.email.as_deref(), &lang));
+                    if let Some(s) = session.as_deref() {
+                        s.rearm();
+                    }
+                    let page_lock = Arc::new(Mutex::new(page));
+                    let open_lock = Arc::new(Mutex::new(()));
+                    let mut wave_futs = Vec::new();
+                    for offset in 0..wave_len {
+                        let step_idx = in_group + offset;
+                        let at = wave_start + offset;
+                        let step = &group.steps[step_idx];
+                        if let Some(m) = &step.machine {
+                            if let Some(reason) = dropped.get(&m.id) {
+                                mark(at, StepState::Skipped, Some(reason.clone()));
+                                page_lock.lock().unwrap().steps[step_idx].1 = signin::PageStep::Left;
+                                continue;
+                            }
+                        }
+                        mark(at, StepState::Running, None);
+                        {
+                            let mut p = page_lock.lock().unwrap();
+                            p.at = wave_start + offset + 1;
+                            p.steps[step_idx].1 = signin::PageStep::Opening;
+                            if let Some(s) = session.as_deref() {
+                                s.show(&p);
+                            }
+                        }
+                        let h = h.clone();
+                        let step = step.clone();
+                        let session = session.clone();
+                        let window = email_window.window;
+                        let stop = stop.clone();
+                        let page_lock = page_lock.clone();
+                        let open_lock = open_lock.clone();
+                        let added_local = step.machine.is_none() && added.contains(&(step.target.provider, &step.target.id));
+                        wave_futs.push(async move {
+                            let outcome = if let Some(machine) = &step.machine {
+                                relayed_wave_step(
+                                    &h,
+                                    &step,
+                                    machine,
+                                    window,
+                                    session.as_ref(),
+                                    &stop,
+                                    open_lock,
+                                    |open| {
+                                        publish_bulk(&h, |b| if let Some(s) = b.steps.get_mut(at) { s.page_at = open.then(chrono::Utc::now) });
+                                        let mut p = page_lock.lock().unwrap();
+                                        p.steps[step_idx].1 = if open { signin::PageStep::Open } else { signin::PageStep::Opening };
+                                        if let Some(s) = session.as_deref() {
+                                            s.show(&p);
+                                        }
+                                    },
+                                )
+                                .await
+                            } else {
+                                local_wave_step(&h, &step, window, session.as_ref(), &stop, added_local).await
+                            };
+                            match &outcome {
+                                Ok(true) => {
+                                    mark(at, StepState::Done, None);
+                                    let mut p = page_lock.lock().unwrap();
+                                    p.steps[step_idx].1 = signin::PageStep::Done;
+                                    if let Some(s) = session.as_deref() {
+                                        s.show(&p);
+                                    }
+                                }
+                                Ok(false) => {
+                                    mark(at, StepState::Skipped, None);
+                                    let mut p = page_lock.lock().unwrap();
+                                    p.steps[step_idx].1 = signin::PageStep::Skipped;
+                                    if let Some(s) = session.as_deref() {
+                                        s.show(&p);
+                                    }
+                                }
+                                Err(_) => {}
+                            }
+                            (step_idx, at, step, outcome)
+                        });
+                    }
+                    let results = futures::future::join_all(wave_futs).await;
+                    page = Arc::try_unwrap(page_lock).ok().unwrap().into_inner().unwrap();
+                    let mut stop_run = false;
+                    for (step_idx, at, step, outcome) in results {
+                        match outcome {
+                            Ok(true) => {
+                                if step.machine.is_none() && step.kind == bulk::Kind::Add {
+                                    added.insert((group.steps[step_idx].target.provider, &group.steps[step_idx].target.id));
+                                }
+                            }
+                            Ok(false) => {}
+                            Err(e) => {
+                                if let Some(machine) = &step.machine {
+                                    match relay::fault(&e) {
+                                        relay::Fault::StopRun => {
+                                            done -= 1;
+                                            mark(at, StepState::Failed, Some(e.clone()));
+                                            error = Some(e);
+                                            failed_provider = Some(step.target.provider);
+                                            stop_run = true;
+                                        }
+                                        fault => {
+                                            mark(at, StepState::Skipped, Some(e.clone()));
+                                            page.steps[step_idx].1 = signin::PageStep::Left;
+                                            if let Some(s) = session.as_deref() {
+                                                s.show(&page);
+                                            }
+                                            let strikes = strikes.entry(machine.id.clone()).or_default();
+                                            *strikes += u32::from(fault == relay::Fault::SkipStep);
+                                            let skipped = if fault == relay::Fault::DropComputer || *strikes >= 2 {
+                                                dropped.insert(machine.id.clone(), e.clone());
+                                                relay::Skipped::computer(&machine.name, &e)
+                                            } else {
+                                                relay::Skipped { account: step.target.account.clone(), ..relay::Skipped::computer(&machine.name, &e) }
+                                            };
+                                            publish_bulk(&h, |b| b.left_out.push(skipped));
+                                        }
+                                    }
+                                } else {
+                                    done -= 1;
+                                    mark(at, StepState::Failed, Some(e.clone()));
+                                    error = Some(e);
+                                    failed_provider = Some(step.target.provider);
+                                    stop_run = true;
+                                }
+                            }
+                        }
+                    }
+                    if stop_run {
+                        drop(email_window);
+                        break 'groups;
+                    }
+                    skip_until = in_group + wave_len;
+                    continue;
+                }
                 let target = &step.target;
                 let at = position;
                 position += 1;
@@ -2626,9 +2815,11 @@ fn left_out_text(lang: &str, left: &[relay::Skipped]) -> String {
 }
 
 /// This computer as `relay::drive` uses it: the user's own SSH to the other computer, the tunnel,
-/// and this computer's browser in the email's window.
+/// and this computer's browser in the email's window. `open_lock` serializes concurrent tab opens
+/// during a simultaneous multi-machine Gemini wave so all tabs land in one browser window.
 struct AppDesk {
     target: signin::Target,
+    open_lock: Option<Arc<Mutex<()>>>,
 }
 
 impl relay::Desk for AppDesk {
@@ -2641,7 +2832,129 @@ impl relay::Desk for AppDesk {
     }
 
     fn open(&self, url: &str) -> Result<(), String> {
+        let _guard = self.open_lock.as_ref().map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
         signin::open(url, &self.target)
+    }
+}
+
+/// One remote computer's Gemini sign-in inside a simultaneous fleet wave (no `monitoring::SIGN_IN`
+/// lock contention so all distinct computers in the wave tunnel and open tabs in parallel).
+#[allow(clippy::too_many_arguments)]
+async fn relayed_wave_step(
+    h: &AppHandle,
+    step: &bulk::Step,
+    machine: &bulk::Machine,
+    window: signin::Window,
+    session: Option<&Arc<signin::Session>>,
+    stop: &tokio::sync::Notify,
+    open_lock: Arc<Mutex<()>>,
+    mut on_page: impl FnMut(bool),
+) -> Result<bool, String> {
+    let target = relay_target(window, session.map(|s| &**s))?;
+    let from = presence::identity().map(|(id, _)| id.to_string()).ok_or("relay_failed")?;
+    let _open = h.state::<AppState>().sign_ins.open();
+    let stopper: Arc<dyn Fn(&str, &str) + Send + Sync> = Arc::new(|host: &str, step: &str| {
+        let (host, step) = (host.to_owned(), step.to_owned());
+        std::thread::spawn(move || {
+            let _ = pairing::relay_call(&pairing::Ssh, &host, &door::Request::RelayStop { step }, Duration::ZERO);
+        });
+    });
+    let relayed = relay::Relayed::new(&machine.host, stopper);
+    let (shared, host, ids, owned) = (
+        relayed.shared.clone(),
+        machine.host.clone(),
+        relay::Ids { from, machine: machine.id.clone() },
+        step.clone(),
+    );
+    let pages = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let counted = pages.clone();
+    let desk = AppDesk { target, open_lock: Some(open_lock) };
+    let task = tauri::async_runtime::spawn_blocking(move || {
+        relay::drive(&desk, &host, &ids, &owned, &shared, &|| {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        })
+    });
+    let mut run = Box::pin(async move { task.await.unwrap_or_else(|_| Err("relay_failed".into())) });
+    let closed = browser_closed(session.map(|s| &**s), None);
+    tokio::pin!(closed);
+    let mut shown = 0;
+    let outcome = loop {
+        let opened = {
+            let pages = pages.clone();
+            async move {
+                while pages.load(std::sync::atomic::Ordering::SeqCst) <= shown {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+            }
+        };
+        tokio::select! {
+            biased;
+            outcome = &mut run => break outcome,
+            _ = stop.notified() => break Err("signin_stopped".into()),
+            _ = &mut closed => {
+                break tokio::time::timeout(SIGN_IN_GRACE, &mut run).await.unwrap_or_else(|_| Err("signin_window_closed".into()));
+            }
+            _ = opened => {
+                shown = pages.load(std::sync::atomic::Ordering::SeqCst);
+                on_page(true);
+            }
+        }
+    };
+    drop(relayed);
+    outcome
+}
+
+/// This computer's own Gemini sign-in inside a simultaneous fleet wave.
+async fn local_wave_step(
+    h: &AppHandle,
+    step: &bulk::Step,
+    window: signin::Window,
+    session: Option<&Arc<signin::Session>>,
+    stop: &tokio::sync::Notify,
+    added_local: bool,
+) -> Result<bool, String> {
+    let target = &step.target;
+    let still = {
+        let state = h.state::<AppState>();
+        let snapshot = state.snapshot.lock().unwrap();
+        let account = snapshot.accounts.iter().find(|a| a.provider == target.provider && a.id == target.id);
+        match step.kind {
+            bulk::Kind::Add => account.is_none(),
+            bulk::Kind::Renew => account.is_some_and(|a| !a.active),
+            bulk::Kind::Connect => account.is_some() || added_local,
+        }
+    };
+    let still = still && match step.kind {
+        bulk::Kind::Add => true,
+        bulk::Kind::Renew => cli_sign_in_due(h, target),
+        bulk::Kind::Connect => needs_monitor_sign_in(h, target).await,
+    };
+    if !still {
+        return Ok(false);
+    }
+    let opens = Opens::Here {
+        window,
+        session: (window == signin::Window::Profile).then(|| session.cloned()).flatten(),
+        placed: Arc::default(),
+    };
+    let run = async {
+        match step.kind {
+            bulk::Kind::Add | bulk::Kind::Renew => add_expected(h, step, &opens).await,
+            bulk::Kind::Connect => {
+                let key = format!("{}:{}", target.provider.name(), target.id);
+                auto_monitor_saved(h, |t| t.manual(&key, true));
+                match start_monitoring_login(h.clone(), target.provider, target.id.clone(), false, Some(opens)).await {
+                    Ok(task) => AbortOnDrop(task).await.unwrap_or_else(|_| Err("monitor_login_failed".into())).map(|()| true),
+                    Err(e) => Err(e),
+                }
+            }
+        }
+    };
+    let mut run = Box::pin(run);
+    tokio::select! {
+        biased;
+        outcome = &mut run => outcome,
+        _ = stop.notified() => Err("signin_stopped".into()),
     }
 }
 
@@ -2693,7 +3006,7 @@ async fn relayed_turn(h: &AppHandle, step: &bulk::Step, machine: &bulk::Machine,
     // How many pages it opened here: one more at each start again.
     let pages = Arc::new(std::sync::atomic::AtomicU32::new(0));
     let counted = pages.clone();
-    let desk = AppDesk { target };
+    let desk = AppDesk { target, open_lock: None };
     let task = tauri::async_runtime::spawn_blocking(move || relay::drive(&desk, &host, &ids, &owned, &shared, &|| {
         counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }));

@@ -207,14 +207,44 @@ fn grouped(steps: Vec<Step>) -> Vec<Group> {
     groups.into_iter().map(|(_, g)| g).collect()
 }
 
-/// Steps grouped by email in the order the emails first appear, Claude before Codex within one.
+/// Steps grouped by email in the order the emails first appear, Claude before Codex before Gemini.
 fn by_email(steps: Vec<Step>) -> Vec<Group> {
     let mut groups = grouped(steps);
     for g in &mut groups {
         // Stable: an account's Add stays before its Connect, accounts keep their order.
-        g.steps.sort_by_key(|s| s.target.provider != Provider::Claude);
+        g.steps.sort_by_key(|s| match s.target.provider {
+            Provider::Claude => 0u8,
+            Provider::Codex => 1,
+            Provider::Gemini => 2,
+        });
     }
     groups
+}
+
+/// How many consecutive steps starting at `start` in an email group are Gemini sign-ins on
+/// distinct computers that can authenticate simultaneously in one browser profile wave.
+///
+/// Each computer runs at most one sign-in in a wave (preserving `Add` before `Connect` on the
+/// same computer and respecting each computer's single relay slot). Returns `1` when fewer than
+/// two distinct computers can start together.
+pub fn gemini_wave(steps: &[Step], start: usize) -> usize {
+    let Some(first) = steps.get(start) else { return 0 };
+    if first.target.provider != Provider::Gemini {
+        return 1;
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut count = 0;
+    for s in &steps[start..] {
+        if s.target.provider != Provider::Gemini {
+            break;
+        }
+        let machine = s.machine.as_ref().map(|m| m.id.as_str()).unwrap_or("");
+        if !seen.insert(machine) {
+            break;
+        }
+        count += 1;
+    }
+    count.max(1)
 }
 
 /// "Sign in all your computers from here" (see `relay`): this computer's plan and each other
@@ -455,5 +485,37 @@ mod tests {
         add_pending(&mut list, [pending(Provider::Claude, "a", None)]);
         assert_eq!(list, [pending(Provider::Claude, "a", Some("a@example.invalid")), pending(Provider::Codex, "a", None)],
             "a later restore without the email keeps the one known; the same id of another provider is another account");
+    }
+
+    #[test]
+    fn gemini_wave_batches_distinct_machines_simultaneously_and_splits_same_machine_steps() {
+        let machine = |name: &str| Machine { id: format!("id-{name}"), name: name.into(), host: name.to_lowercase() };
+        let step = |kind: Kind, provider: Provider, id: &str, m: Option<Machine>| Step {
+            kind,
+            target: Target { provider, id: id.into(), account: Some("fleet@example.invalid".into()), ended: None },
+            email: Some("fleet@example.invalid".into()),
+            machine: m,
+        };
+        let steps = vec![
+            step(Kind::Add, Provider::Claude, "cl-here", None),
+            step(Kind::Add, Provider::Gemini, "gm-here", None),
+            step(Kind::Add, Provider::Gemini, "gm-desk", Some(machine("DESK"))),
+            step(Kind::Add, Provider::Gemini, "gm-mini", Some(machine("MINI"))),
+            step(Kind::Connect, Provider::Gemini, "gm-here", None),
+            step(Kind::Connect, Provider::Gemini, "gm-desk", Some(machine("DESK"))),
+            step(Kind::Connect, Provider::Gemini, "gm-mini", Some(machine("MINI"))),
+        ];
+        assert_eq!(gemini_wave(&steps, 0), 1, "non-Gemini steps stay sequential");
+        assert_eq!(gemini_wave(&steps, 1), 3, "distinct fleet machines run Gemini CLI auth simultaneously in one wave");
+        assert_eq!(gemini_wave(&steps, 4), 3, "distinct fleet machines then run Gemini monitoring auth simultaneously in the next wave");
+        // Same machine appearing twice in a row (e.g. Add then Connect on DESK) stays split across waves
+        // so the machine finishes CLI auth before connecting monitoring.
+        let same_machine = vec![
+            step(Kind::Add, Provider::Gemini, "gm-desk", Some(machine("DESK"))),
+            step(Kind::Connect, Provider::Gemini, "gm-desk", Some(machine("DESK"))),
+            step(Kind::Add, Provider::Gemini, "gm-mini", Some(machine("MINI"))),
+        ];
+        assert_eq!(gemini_wave(&same_machine, 0), 1, "same machine must not overlap its own Add and Connect steps");
+        assert_eq!(gemini_wave(&same_machine, 1), 2, "distinct machines still batch together");
     }
 }
