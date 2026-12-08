@@ -17,11 +17,12 @@ pub const LEGACY_IDENTIFIER: &str = "dev.thelio.usagebar";
 pub struct Providers {
     pub claude: bool,
     pub codex: bool,
+    pub gemini: bool,
 }
 
 impl Default for Providers {
     fn default() -> Self {
-        Self { claude: true, codex: true }
+        Self { claude: true, codex: true, gemini: true }
     }
 }
 
@@ -85,6 +86,7 @@ impl Default for Notifications {
 pub struct Balancer {
     pub claude: Rule,
     pub codex: Rule,
+    pub gemini: Rule,
 }
 
 impl Balancer {
@@ -92,6 +94,7 @@ impl Balancer {
         match provider {
             Provider::Claude => self.claude,
             Provider::Codex => self.codex,
+            Provider::Gemini => self.gemini,
         }
     }
 }
@@ -527,7 +530,7 @@ pub fn patched(current: &Settings, patch: &serde_json::Value, updates_enabled: b
     if next.language != current.language && !LANGUAGES.contains(&next.language.as_str()) {
         return Err(format!("language must be one of {LANGUAGES:?}"));
     }
-    for (rule, before) in [(next.balancer.claude, current.balancer.claude), (next.balancer.codex, current.balancer.codex)] {
+    for (rule, before) in [(next.balancer.claude, current.balancer.claude), (next.balancer.codex, current.balancer.codex), (next.balancer.gemini, current.balancer.gemini)] {
         if rule.threshold != before.threshold && (!(50..=95).contains(&rule.threshold) || rule.threshold % 5 != 0) {
             return Err("balancer thresholds must be 50–95 in steps of 5".into());
         }
@@ -540,7 +543,7 @@ pub fn patched(current: &Settings, patch: &serde_json::Value, updates_enabled: b
             continue;
         }
         *alias = alias.trim().to_string();
-        let valid_key = key.split_once(':').is_some_and(|(p, id)| ["claude", "codex"].contains(&p) && !id.is_empty());
+        let valid_key = key.split_once(':').is_some_and(|(p, id)| ["claude", "codex", "gemini"].contains(&p) && !id.is_empty());
         let printable = !alias.chars().any(char::is_control);
         if !valid_key || alias.is_empty() || !printable || alias.chars().count() > 64 {
             return Err(format!("aliases are keyed \"provider:account id\" with a printable name of 1–64 characters (got {key:?})"));
@@ -550,7 +553,7 @@ pub fn patched(current: &Settings, patch: &serde_json::Value, updates_enabled: b
         if current.subscriptions.get(key) == Some(plan) {
             continue;
         }
-        let valid_key = key.split_once(':').is_some_and(|(p, id)| ["claude", "codex"].contains(&p) && !id.is_empty());
+        let valid_key = key.split_once(':').is_some_and(|(p, id)| ["claude", "codex", "gemini"].contains(&p) && !id.is_empty());
         let day = plan.billing_day.map_or(true, |d| (1..=31).contains(&d));
         let cost = plan.monthly_cost.map_or(true, |c| c.is_finite() && (0.0..=10_000.0).contains(&c));
         if !valid_key || !day || !cost {
@@ -574,7 +577,7 @@ pub fn patched(current: &Settings, patch: &serde_json::Value, updates_enabled: b
         }
     }
     for key in next.web_use.keys().filter(|k| !current.web_use.contains_key(*k)) {
-        if !key.split_once(':').is_some_and(|(p, id)| ["claude", "codex"].contains(&p) && !id.is_empty()) {
+        if !key.split_once(':').is_some_and(|(p, id)| ["claude", "codex", "gemini"].contains(&p) && !id.is_empty()) {
             return Err(format!("web_use is keyed \"provider:account id\" with true or false (got {key:?})"));
         }
     }
@@ -703,17 +706,17 @@ mod patch_tests {
             (json!({ "balancer": { "codex": { "threshold": 97 } } }), "threshold range"),
             (json!({ "balancer": { "codex": { "threshold": 72 } } }), "threshold step"),
             (json!({ "auto_update": true }), "manual-update build"),
-            (json!({ "aliases": { "gemini:x": "Name" } }), "alias provider"),
+            (json!({ "aliases": { "bogus:x": "Name" } }), "alias provider"),
             (json!({ "aliases": { "claude:x": "  " } }), "blank alias"),
             (json!({ "subscriptions": { "claude:x": { "billing_day": 32 } } }), "billing day"),
             (json!({ "subscriptions": { "claude:x": { "monthly_cost": -1 } } }), "negative cost"),
             (json!({ "subscriptions": { "claude:x": { "cancel_after": "soon" } } }), "cancel date"),
             (json!({ "subscriptions": { "claude:x": { "cancel": true } } }), "unknown plan field"),
-            (json!({ "subscriptions": { "gemini:x": { "billing_day": 3 } } }), "subscription provider"),
+            (json!({ "subscriptions": { "bogus:x": { "billing_day": 3 } } }), "subscription provider"),
             (json!([1]), "not an object"),
             (json!({ "presence_folder": "relative\\folder" }), "relative presence folder"),
             (json!({ "presence_remote": "--config" }), "remote read as a flag"),
-            (json!({ "web_use": { "gemini:x": true } }), "web_use provider"),
+            (json!({ "web_use": { "bogus:x": true } }), "web_use provider"),
             (json!({ "web_use": { "claude:x": "yes" } }), "web_use type"),
             (json!({ "unexpected_min_rise": 0 }), "rise too small"),
             (json!({ "unexpected_min_rise": 21 }), "rise too large"),

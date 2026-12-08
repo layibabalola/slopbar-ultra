@@ -215,6 +215,8 @@ input[type="range"]:active::-webkit-slider-thumb { background: radial-gradient(c
 .logo.claude svg { width: 16px; height: 16px; }
 .logo.codex { background: #000; }
 .logo.codex svg { width: 14px; height: 14px; }
+.logo.gemini { background: linear-gradient(135deg, #4285f4, #9b72cb); }
+.logo.gemini svg { width: 15px; height: 15px; }
 @media (prefers-color-scheme: dark) { .logo.codex { box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.12); } }
 
 /* Accounts */

@@ -1720,7 +1720,7 @@ mod tests {
         // A reading this SlopBar cannot read (another provider, a number where text goes) is
         // dropped, not the roster with it.
         let mut odd: serde_json::Value = serde_json::to_value(&roster).unwrap();
-        odd["readings"].as_array_mut().unwrap().insert(0, serde_json::json!({ "provider": "gemini", "id": "cl-one", "taken_at": taken(1), "windows": [] }));
+        odd["readings"].as_array_mut().unwrap().insert(0, serde_json::json!({ "provider": "bogus", "id": "cl-one", "taken_at": taken(1), "windows": [] }));
         odd["readings"][1]["windows"][0]["used_percent"] = serde_json::json!("lots");
         let bytes = crate::backup::seal_bytes(FORMAT, &serde_json::to_vec(&odd).unwrap(), &key).unwrap();
         let back = open(&bytes, &pass("synthetic roster passphrase"), &mut HashMap::new()).unwrap();

@@ -315,7 +315,7 @@ fn windows_own_cmd_runs_even_with_another_cmd_on_path() {
     let path = join(&[t.0.clone(), system()]);
     let out = Command::new(cmd_exe()).args(["/d", "/c", "echo windows-cmd"]).env("PATH", &path).output().unwrap();
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "windows-cmd");
-    let source = crate::sources::Source { label: "test".into(), home: t.0.clone(), claude_dir: None, codex_dir: None, distro: None, native_home: t.0.to_string_lossy().into_owned() };
+    let source = crate::sources::Source { label: "test".into(), home: t.0.clone(), claude_dir: None, codex_dir: None, gemini_dir: None, distro: None, native_home: t.0.to_string_lossy().into_owned() };
     let command = crate::login::command(Provider::Claude, &source, &t.0, &source.native_home, "claude --version", false);
     assert_eq!(Path::new(command.get_program()), cmd_exe());
 }
@@ -399,7 +399,7 @@ fn the_sign_in_runs_the_cli_found_through_login_command() {
             std::fs::write(dir.join(format!("{cli}.cmd")), format!("@echo {said} {cli} %*\r\n")).unwrap();
         }
     }
-    let source = crate::sources::Source { label: "test".into(), home: t.0.clone(), claude_dir: None, codex_dir: None, distro: None, native_home: t.0.to_string_lossy().into_owned() };
+    let source = crate::sources::Source { label: "test".into(), home: t.0.clone(), claude_dir: None, codex_dir: None, gemini_dir: None, distro: None, native_home: t.0.to_string_lossy().into_owned() };
     let run = |provider: Provider, p: &Places, action: &str, visible: bool| {
         let dir = t.0.join(format!(".slopbar-login-{}-{}", name(provider), u8::from(visible)));
         std::fs::create_dir_all(&dir).unwrap();
@@ -424,6 +424,28 @@ fn the_sign_in_runs_the_cli_found_through_login_command() {
     let mut p = places(&t.0, &[]);
     p.child = vec![stale.clone(), system()];
     assert_eq!(run(Provider::Claude, &p, "claude /d /c echo %DISABLE_AUTOUPDATER%-%NODE_USE_SYSTEM_CA%", false), "1-1");
+}
+
+#[test]
+fn parses_gemini_oauth_js_and_finds_antigravity_cli() {
+    let sample = r#"
+        const OAUTH_CLIENT_ID = 'synth-client-id.apps.googleusercontent.com';
+        const OAUTH_CLIENT_SECRET = 'synth-client-secret';
+    "#;
+    assert_eq!(
+        parse_gemini_oauth_js(sample),
+        Some(("synth-client-id.apps.googleusercontent.com".into(), Some("synth-client-secret".into())))
+    );
+    assert_eq!(parse_gemini_oauth_js("no constants here"), None);
+
+    let t = TempDir::new();
+    let bin = t.0.join(".gemini").join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let agy = bin.join("agy.exe");
+    std::fs::write(&agy, b"").unwrap();
+    let mut p = places(&t.0, &[]);
+    p.home = Some(t.0.clone());
+    assert_eq!(find_antigravity_in(&p), Some(agy));
 }
 
 /// On a computer with the Claude desktop app (run by hand: `cargo test --lib real_desktop_copy --

@@ -337,6 +337,7 @@ fn label(p: Provider) -> &'static str {
     match p {
         Provider::Claude => "Claude",
         Provider::Codex => "Codex",
+        Provider::Gemini => "Gemini",
     }
 }
 
@@ -359,7 +360,7 @@ fn check(id: impl Into<String>, status: Status, title: impl Into<String>, reason
 fn sign_in_limit(p: Provider) -> &'static str {
     match p {
         Provider::Claude => "Claude ends every sign-in about 30 days after it is made, and renewing cannot extend it.",
-        Provider::Codex => "The provider ends each sign-in on the date it set when it was made, and renewing cannot extend it.",
+        Provider::Codex | Provider::Gemini => "The provider ends each sign-in on the date it set when it was made, and renewing cannot extend it.",
     }
 }
 
@@ -425,7 +426,7 @@ fn cli_sign_ins(accounts: &[AccountUsage], other_computers: usize, now: DateTime
         let Some(at) = a.cli_ends_at else { continue };
         let id = format!("cli_signin:{}:{}", a.provider.key(), a.id);
         if a.active {
-            let cli = match a.provider { Provider::Claude => "claude /login", Provider::Codex => "codex login" };
+            let cli = match a.provider { Provider::Claude => "claude /login", Provider::Codex => "codex login", Provider::Gemini => "gemini" };
             if at <= now {
                 rows.push(check(id, Status::Problem, format!("{}: CLI sign-in ended", name(a)),
                     format!("{} The CLI's own sign-in, in use now, ended {}: the CLI stops until it signs in again. Run `{cli}`, or Use another account; the CLI manages this sign-in, so SlopBar leaves it alone.",
@@ -620,7 +621,7 @@ pub fn checks(inputs: &Inputs, now: DateTime<Utc>) -> Report {
     // the one in use; Sign in all accounts makes a new one for an account not in use.
     // Not in use, it is a warning, as a saved sign-in that ended is: nothing fails until a switch.
     for a in inputs.accounts.iter().filter(|a| a.cli_rejected) {
-        let cli = match a.provider { Provider::Claude => "claude /login", Provider::Codex => "codex login" };
+        let cli = match a.provider { Provider::Claude => "claude /login", Provider::Codex => "codex login", Provider::Gemini => "gemini" };
         let (status, how, fix) = if a.active {
             (Status::Problem, format!("Run `{cli}` to sign the CLI in again; the CLI manages that sign-in."), Fix::OpenSettings { page: "accounts" })
         } else if crate::bulk::rejected_claude_login(a) && !a.id.starts_with("token:") {

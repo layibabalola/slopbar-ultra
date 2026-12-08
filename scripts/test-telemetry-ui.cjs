@@ -52,8 +52,8 @@ async function setup(page, label) {
         if (command === 'get_usage' || command === 'refresh') return data;
         if (command === 'disconnect_monitoring') return { snapshot: data, revoked: true };
         if (command === 'export_diagnostics') { if (window.testExportFail) throw new Error('PRIVATE-export-error'); return 'C:\\test\\SlopBar-Diagnostics.json'; }
-        if (command === 'get_settings') return { providers: { claude: true, codex: true }, language: 'en', aliases: {}, refresh_minutes: 5, launch_at_login: false, auto_update: true,
-          notifications: { usage: true, resets: true, switches: true }, balancer: { claude: { auto: false, threshold: 90 }, codex: { auto: false, threshold: 90 } } };
+        if (command === 'get_settings') return { providers: { claude: true, codex: true, gemini: true }, language: 'en', aliases: {}, refresh_minutes: 5, launch_at_login: false, auto_update: true,
+          notifications: { usage: true, resets: true, switches: true }, balancer: { claude: { auto: false, threshold: 90 }, codex: { auto: false, threshold: 90 }, gemini: { auto: false, threshold: 90 } } };
         if (command === 'system_locale') return 'en-US';
         if (command === 'taskbar_theme') return 'dark';
         if (command === 'app_version') return '0.1.0';

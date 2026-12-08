@@ -94,6 +94,7 @@ pub fn name(provider: Provider) -> &'static str {
     match provider {
         Provider::Claude => "claude",
         Provider::Codex => "codex",
+        Provider::Gemini => "gemini",
     }
 }
 
@@ -103,6 +104,7 @@ pub fn install_hint(provider: Provider) -> (&'static str, &'static str) {
     match provider {
         Provider::Claude => ("Claude Code", "irm https://claude.ai/install.ps1 | iex"),
         Provider::Codex => ("Codex CLI", r#"powershell -ExecutionPolicy ByPass -c "irm https://chatgpt.com/codex/install.ps1 | iex""#),
+        Provider::Gemini => ("Gemini CLI", "npm install -g @google/gemini-cli"),
     }
 }
 
@@ -175,8 +177,108 @@ pub fn find_in(provider: Provider, places: &Places) -> Option<Found> {
         Provider::Claude => desktop_copies(places).into_iter().next().map(|exe| Found { exe, kind: Kind::DesktopApp }),
         // The Codex app's own codex.exe is a preview build the app replaces as it updates; a
         // sign-in can hold it open for 15 minutes.
-        Provider::Codex => None,
+        Provider::Codex | Provider::Gemini => None,
     }
+}
+
+/// Finds the Google Antigravity CLI (`agy`) on Windows: on PATH, in `%USERPROFILE%\.gemini\bin`,
+/// `%LOCALAPPDATA%\agy\bin`, `%USERPROFILE%\.local\bin`, or `ANTIGRAVITY_CLI_PATH`.
+pub fn find_antigravity() -> Option<PathBuf> {
+    if let Some(explicit) = std::env::var_os("ANTIGRAVITY_CLI_PATH").filter(|v| !v.is_empty()) {
+        let p = PathBuf::from(explicit);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    find_antigravity_in(&Places::current())
+}
+
+pub fn find_antigravity_in(places: &Places) -> Option<PathBuf> {
+    let extra = [
+        places.home.as_ref().map(|h| h.join(".gemini").join("bin")),
+        places.local.as_ref().map(|l| l.join("agy").join("bin")),
+        places.home.as_ref().map(|h| h.join(".local").join("bin")),
+        places.roaming.as_ref().map(|r| r.join("npm")),
+    ];
+    let mut seen = HashSet::new();
+    for dir in places.path.iter().cloned().chain(extra.into_iter().flatten()) {
+        if !seen.insert(key(&dir)) || !carriable(&dir) || !dir.is_dir() {
+            continue;
+        }
+        if let Some(exe) = in_dir(&dir, "agy", &places.pathext) {
+            if !app_folder(&dir, places.local.as_deref()) {
+                return Some(exe);
+            }
+        }
+    }
+    None
+}
+
+/// Extracts Google's installed-app OAuth client ID and optional client secret from the locally
+/// installed `@google/gemini-cli` package (or `GEMINI_OAUTH_CLIENT_ID` / `GEMINI_OAUTH_CLIENT_SECRET`
+/// env vars) so monitoring can renew independent Gemini CLI OAuth sessions without embedding client
+/// secrets in source control.
+pub fn gemini_oauth_client() -> (String, Option<String>) {
+    const DEFAULT_CLIENT_ID: &str = "681255809395-oo8ft2oprdrnp9e3aqf6av3hmdib135j.apps.googleusercontent.com";
+    let env_id = std::env::var("GEMINI_OAUTH_CLIENT_ID").ok().filter(|s| !s.trim().is_empty());
+    let env_secret = std::env::var("GEMINI_OAUTH_CLIENT_SECRET").ok().filter(|s| !s.trim().is_empty());
+    if let (Some(id), Some(secret)) = (&env_id, &env_secret) {
+        return (id.clone(), Some(secret.clone()));
+    }
+    let places = Places::current();
+    let extracted = extract_gemini_oauth_from_places(&places);
+    let id = env_id
+        .or_else(|| extracted.as_ref().map(|(id, _)| id.clone()))
+        .unwrap_or_else(|| DEFAULT_CLIENT_ID.to_string());
+    let secret = env_secret.or_else(|| extracted.and_then(|(_, s)| s));
+    (id, secret)
+}
+
+fn extract_gemini_oauth_from_places(places: &Places) -> Option<(String, Option<String>)> {
+    let mut roots = Vec::new();
+    if let Some(found) = find_in(Provider::Gemini, places) {
+        if let Some(parent) = found.exe.parent() {
+            roots.push(parent.join("node_modules"));
+            if let Some(grand) = parent.parent() {
+                roots.push(grand.join("lib").join("node_modules"));
+                roots.push(grand.join("node_modules"));
+            }
+        }
+    }
+    if let Some(roaming) = &places.roaming {
+        roots.push(roaming.join("npm").join("node_modules"));
+    }
+    for root in roots {
+        let candidates = [
+            root.join("@google").join("gemini-cli").join("node_modules").join("@google").join("gemini-cli-core").join("dist").join("src").join("code_assist").join("oauth2.js"),
+            root.join("@google").join("gemini-cli-core").join("dist").join("src").join("code_assist").join("oauth2.js"),
+        ];
+        for path in candidates {
+            if let Ok(text) = std::fs::read_to_string(&path) {
+                if let Some(pair) = parse_gemini_oauth_js(&text) {
+                    return Some(pair);
+                }
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn parse_gemini_oauth_js(text: &str) -> Option<(String, Option<String>)> {
+    fn extract_const(text: &str, name: &str) -> Option<String> {
+        let at = text.find(name)?;
+        let rest = &text[at + name.len()..];
+        let eq = rest.find('=')?;
+        let after = rest[eq + 1..].trim_start();
+        let quote = after.chars().next().filter(|c| *c == '\'' || *c == '"')?;
+        let inner = &after[1..];
+        let end = inner.find(quote)?;
+        let val = inner[..end].trim();
+        (!val.is_empty()).then(|| val.to_string())
+    }
+    let id = extract_const(text, "OAUTH_CLIENT_ID")?;
+    let secret = extract_const(text, "OAUTH_CLIENT_SECRET");
+    Some((id, secret))
 }
 
 fn launch_in(provider: Provider, places: &Places, extra_ca: bool) -> Launch {

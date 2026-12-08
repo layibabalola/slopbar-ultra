@@ -671,6 +671,56 @@ async fn switch_desktop(app: &AppHandle, provider: Provider, id: &str) -> deskto
             });
             DesktopSwitch::Guided { expected: name }
         }
+        Some(Signed::GeminiEmail(current)) => {
+            let target_email = app
+                .state::<AppState>()
+                .snapshot
+                .lock()
+                .unwrap()
+                .accounts
+                .iter()
+                .find(|a| a.provider == Provider::Gemini && a.id == id)
+                .and_then(|a| a.email.clone())
+                .or_else(|| {
+                    accounts::load_slots()
+                        .into_iter()
+                        .find(|s| s.provider == Provider::Gemini && s.id == id)
+                        .and_then(|s| s.email)
+                });
+            let Some(email) = target_email.filter(|e| !e.is_empty()) else {
+                return DesktopSwitch::NotInstalled;
+            };
+            if current.eq_ignore_ascii_case(&email) {
+                return DesktopSwitch::Already;
+            }
+            let _ = desktop_apps::open_gemini();
+            let _ = crate::notify::notify(
+                app.clone(),
+                crate::i18n::t(&lang, "desktopGuideTitle", &[("name", &name)]),
+                crate::i18n::t(&lang, "desktopGuideBody", &[("name", &name)]),
+                None,
+                None,
+            );
+            let (watcher, done_name) = (app.clone(), name.clone());
+            tauri::async_runtime::spawn(async move {
+                let cancelled = move || DESKTOP_GUIDE.load(std::sync::atomic::Ordering::SeqCst) != generation;
+                let signed = tauri::async_runtime::spawn_blocking(move || desktop_apps::wait_for_gemini(&email, &cancelled))
+                    .await
+                    .unwrap_or(false);
+                if signed {
+                    let lang = crate::i18n::resolve(&watcher.state::<AppState>().settings.lock().unwrap().language);
+                    let _ = crate::notify::notify(
+                        watcher.clone(),
+                        crate::i18n::t(&lang, "desktopGuideDone", &[("name", &done_name)]),
+                        String::new(),
+                        None,
+                        None,
+                    );
+                    do_refresh(&watcher).await;
+                }
+            });
+            DesktopSwitch::Guided { expected: name }
+        }
     }
 }
 
@@ -1449,7 +1499,7 @@ async fn relay_plan(app: &AppHandle, monitoring: bool, from: &str) -> serde_json
         "machine": presence::identity().map(|(id, name)| serde_json::json!({ "id": id, "name": name })),
         "relay": relay::VERSION,
         "plan": sign_in_plan(app, monitoring),
-        "own_readings": { "claude": settings.balancer.claude.auto, "codex": settings.balancer.codex.auto, "rotate": settings.rotate_at.keys().collect::<Vec<_>>() },
+        "own_readings": { "claude": settings.balancer.claude.auto, "codex": settings.balancer.codex.auto, "gemini": settings.balancer.gemini.auto, "rotate": settings.rotate_at.keys().collect::<Vec<_>>() },
         "in_use": in_use_ending(&snapshot, chrono::Utc::now()),
         "busy": busy,
         "ssh_shell": ssh_shell,
@@ -1850,7 +1900,11 @@ async fn page_opened(session: Option<&signin::Session>, since: std::time::System
 /// What a sign-in is, as an email's page lists it: "Claude" (the account's own sign-in, new or
 /// made again), "Codex monitoring", "Claude for VIRTUAL-TEN" (another computer's, see `relay`).
 fn step_name(lang: &str, step: &bulk::Step) -> String {
-    let provider = match step.target.provider { Provider::Claude => "Claude", Provider::Codex => "Codex" };
+    let provider = match step.target.provider {
+        Provider::Claude => "Claude",
+        Provider::Codex => "Codex",
+        Provider::Gemini => "Gemini",
+    };
     let key = if step.kind == bulk::Kind::Connect { "signinPageStepConnect" } else { "signinPageStepAdd" };
     let name = crate::i18n::t(lang, key, &[("provider", provider)]);
     // Another computer's sign-in names that computer: one email's page lists every computer's.

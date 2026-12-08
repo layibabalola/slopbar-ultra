@@ -561,7 +561,11 @@ pub fn breakdown<Tz: TimeZone>(index: &Index, log: &active_log::Log, known: &[Kn
     let wanted = |p: Provider| filter.provider.map_or(true, |f| f == p);
     let mut slices: BTreeMap<(u8, Option<SlotKey>), Acc> = BTreeMap::new();
     let mut providers: BTreeMap<u8, Acc> = BTreeMap::new();
-    let order = |p: Provider| if p == Provider::Claude { 0u8 } else { 1 };
+    let order = |p: Provider| match p {
+        Provider::Claude => 0u8,
+        Provider::Codex => 1,
+        Provider::Gemini => 2,
+    };
     resolve(index, log, known, start, tz, |r| {
         if !wanted(r.provider) || r.local.date() < since { return; }
         if let Some(a) = &filter.account {
@@ -576,7 +580,11 @@ pub fn breakdown<Tz: TimeZone>(index: &Index, log: &active_log::Log, known: &[Kn
         slices.entry((order(r.provider), r.slot.clone())).or_default().add(&r, &key);
     });
     let by_day = filter.group_by == GroupBy::Day;
-    let provider_of = |o: u8| if o == 0 { Provider::Claude } else { Provider::Codex };
+    let provider_of = |o: u8| match o {
+        0 => Provider::Claude,
+        1 => Provider::Codex,
+        _ => Provider::Gemini,
+    };
     let mut accounts = vec![];
     for k in known.iter().filter(|k| wanted(k.provider) && filter.account.as_ref().map_or(true, |a| *a == k.id)) {
         let acc = slices.remove(&(order(k.provider), Some(SlotKey::Known(k.id.clone())))).unwrap_or_default();
@@ -638,13 +646,17 @@ pub fn daily<Tz: TimeZone>(index: &Index, log: &active_log::Log, known: &[Known]
     let emails: HashMap<&str, Option<&String>> = known.iter().map(|k| (k.id.as_str(), k.email.as_ref())).collect();
     let mut rows: BTreeMap<(NaiveDate, u8, Option<SlotKey>, Attribution, String, String), Tokens> = BTreeMap::new();
     resolve(index, log, known, now - Duration::days(LOOKBACK_DAYS), tz, |r| {
-        let p = if r.provider == Provider::Claude { 0 } else { 1 };
+        let p = match r.provider {
+            Provider::Claude => 0u8,
+            Provider::Codex => 1,
+            Provider::Gemini => 2,
+        };
         rows.entry((r.local.date(), p, r.slot.clone(), r.how, r.repo.to_string(), r.model.to_string())).or_default().add(&r.tokens);
     });
     rows.into_iter().map(|((day, p, slot, attribution, repo, model), tokens)| {
         let id = slot.map(|s| match s { SlotKey::Known(id) | SlotKey::Unknown(id) => id });
         DailyRow {
-            day, provider: if p == 0 { Provider::Claude } else { Provider::Codex },
+            day, provider: match p { 0 => Provider::Claude, 1 => Provider::Codex, _ => Provider::Gemini },
             email: id.as_deref().and_then(|i| emails.get(i).copied().flatten().cloned()),
             attribution, id, repo, model, tokens,
         }

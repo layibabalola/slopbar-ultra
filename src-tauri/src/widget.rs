@@ -196,6 +196,7 @@ pub fn provider_name(p: Provider) -> &'static str {
     match p {
         Provider::Claude => "Claude",
         Provider::Codex => "Codex",
+        Provider::Gemini => "Gemini",
     }
 }
 
@@ -293,6 +294,7 @@ pub fn account_error(texts: &dyn Texts, provider: &str, a: &AccountUsage) -> Opt
 pub fn error_text(texts: &dyn Texts, provider: &str, code: &str) -> String {
     let cli = match provider {
         "Claude" => "Claude Code",
+        "Gemini" => "Gemini CLI",
         other => other,
     };
     let vars = [("provider", cli)];
@@ -536,6 +538,7 @@ pub fn mark_size(p: Provider) -> f32 {
     match p {
         Provider::Claude => 14.0,
         Provider::Codex => 12.0,
+        Provider::Gemini => 13.0,
     }
 }
 
@@ -544,7 +547,7 @@ pub const MARK_VIEW: f32 = 24.0;
 
 pub fn mark_path(p: Provider) -> &'static [Seg] {
     use std::sync::OnceLock;
-    static MARKS: OnceLock<[Vec<Seg>; 2]> = OnceLock::new();
+    static MARKS: OnceLock<[Vec<Seg>; 3]> = OnceLock::new();
     let marks = MARKS.get_or_init(|| {
         let read = |key: &str| {
             let at = MARKS_JS.find(&format!("{key}: `")).unwrap_or(0);
@@ -552,11 +555,12 @@ pub fn mark_path(p: Provider) -> &'static [Seg] {
             let d = rest.find(" d=\"").map(|i| &rest[i + 4..]).unwrap_or("");
             parse_path(&d[..d.find('"').unwrap_or(0)])
         };
-        [read("claude"), read("codex")]
+        [read("claude"), read("codex"), read("gemini")]
     });
     match p {
         Provider::Claude => &marks[0],
         Provider::Codex => &marks[1],
+        Provider::Gemini => &marks[2],
     }
 }
 
@@ -1086,11 +1090,12 @@ mod tests {
     }
 
     #[test]
-    fn reads_both_marks_from_the_frontend() {
+    fn reads_all_provider_marks_from_the_frontend() {
         for p in Provider::ALL {
             let path = mark_path(p);
-            assert!(path.len() > 20, "{p:?}: {}", path.len());
+            assert!(path.len() >= 6, "{p:?}: {}", path.len());
             assert!(matches!(path[0], Seg::Move(..)));
+            assert!(matches!(path.last(), Some(Seg::Close)), "{p:?}: unclosed mark");
             // Every point stays inside the 24-unit view box.
             for seg in path {
                 let pts: Vec<(f32, f32)> = match *seg {

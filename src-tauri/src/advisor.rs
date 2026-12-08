@@ -248,6 +248,7 @@ fn tiers(provider: Provider) -> &'static [(&'static str, f64, f64)] {
     match provider {
         Provider::Claude => &[("Max 20x", 1.0, 200.0), ("Max 5x", 0.25, 100.0), ("Pro", 0.05, 20.0)],
         Provider::Codex => &[("Pro 500", 2.5, 500.0), ("Pro 200", 1.0, 200.0), ("Pro 100", 0.5, 100.0), ("Plus", 0.1, 20.0)],
+        Provider::Gemini => &[("AI Ultra", 1.0, 250.0), ("AI Pro", 0.08, 20.0)],
     }
 }
 

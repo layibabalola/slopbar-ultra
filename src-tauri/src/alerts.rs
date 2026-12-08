@@ -117,7 +117,7 @@ pub fn phone_forward(lang: &str, kind: PhoneKind, provider: &str) -> Phone {
 }
 
 fn provider_str(p: Provider) -> &'static str {
-    match p { Provider::Claude => "claude", Provider::Codex => "codex" }
+    match p { Provider::Claude => "claude", Provider::Codex => "codex", Provider::Gemini => "gemini" }
 }
 
 fn nonempty(s: Option<&str>) -> Option<&str> {
@@ -167,7 +167,7 @@ fn usable_reset_hint(lang: &str, a: &AccountUsage, window: &str) -> String {
     };
     match a.provider {
         Provider::Claude => t(lang, "nLimitHasResetNamed", &[("reset", &fmt::reset_name(lang, &r.kind, r.title.as_deref(), true))]),
-        Provider::Codex => t(lang, "nLimitHasReset", &[]),
+        Provider::Codex | Provider::Gemini => t(lang, "nLimitHasReset", &[]),
     }
 }
 

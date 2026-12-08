@@ -119,7 +119,7 @@ function renderCompact(snap) {
   else if (!snap.accounts.length) items = [`<span class="dim">${t("noAccounts")}</span>`];
   else if (toast) items = [`<span class="chip toast">${esc(toast)}</span>`];
   else {
-    const shown = ["claude", "codex"]
+    const shown = ["claude", "codex", "gemini"]
       .map((p) => snap.accounts.find((a) => a.provider === p && a.active) ?? snap.accounts.find((a) => a.provider === p))
       .filter(Boolean);
     items = shown.map(chip);
@@ -128,7 +128,7 @@ function renderCompact(snap) {
   $widget.setAttribute("aria-label", t("title"));
 }
 
-const PROVIDER_NAME = { claude: "Claude", codex: "Codex" };
+const PROVIDER_NAME = { claude: "Claude", codex: "Codex", gemini: "Gemini" };
 
 const accountName = (a) => a.alias || a.email || t("unknownAccount");
 
@@ -204,7 +204,7 @@ function renderDetails(snap) {
   const layout = current?.compact_flyout ? "compact" : "full";
   if ($accounts.dataset.layout !== layout) { $accounts.replaceChildren(); $accounts.dataset.layout = layout; }
   if (layout === "compact") { renderCompactList(snap); return; }
-  const groups = ["claude", "codex"]
+  const groups = ["claude", "codex", "gemini"]
     .map((p) => [p, providerAccounts(snap, p)])
     .filter(([, list]) => list.length);
   patch($accounts, groups.map(([provider, list]) => `
@@ -257,7 +257,7 @@ function renderDetails(snap) {
  * under the name, the machines it is in use on. The row's tooltip says everything the full card
  * would (accountTip), and screen readers get the same text as the row's description. */
 function renderCompactList(snap) {
-  const list = ["claude", "codex"].flatMap((p) => providerAccounts(snap, p));
+  const list = ["claude", "codex", "gemini"].flatMap((p) => providerAccounts(snap, p));
   patch($accounts, `<div class="compact-list" role="list" aria-label="${esc(t("title"))}">${list.map((a, i) => {
     const key = `${a.provider}:${a.id}`;
     // Another computer's newer reading while this one has none fresh, marked as such: its number

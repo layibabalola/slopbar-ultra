@@ -1,6 +1,7 @@
 pub mod claude;
 pub mod codex;
 pub mod evidence;
+pub mod gemini;
 
 use std::collections::HashMap;
 
@@ -109,6 +110,7 @@ pub async fn fetch_all(
     let enabled = |p: Provider| match p {
         Provider::Claude => settings.providers.claude,
         Provider::Codex => settings.providers.codex,
+        Provider::Gemini => settings.providers.gemini,
     };
     let slots: Vec<&Slot> = slots.iter().filter(|s| enabled(s.provider)).collect();
     let now = Utc::now();
@@ -168,7 +170,10 @@ pub async fn fetch_all(
             acc.credits = entry.credits.clone();
             // Titles cleaned again as shown, for those a reading by an older build kept as they came.
             acc.resets = unexpired(entry.resets.clone(), Utc::now()).into_iter().map(|mut r| {
-                r.title = match slot.provider { Provider::Codex => r.title.as_deref().and_then(codex::title), Provider::Claude => None };
+                r.title = match slot.provider {
+                    Provider::Codex => r.title.as_deref().and_then(codex::title),
+                    Provider::Claude | Provider::Gemini => None,
+                };
                 r
             }).collect();
             acc.resets_withheld = entry.resets_withheld;
@@ -201,7 +206,15 @@ pub async fn fetch_all(
         a.monitor_renewal = monitoring::renewal(state, error, now).kind();
     }
     // A stable order: switching accounts must not reshuffle the list.
-    out.sort_by_key(|a| (a.provider != Provider::Claude, a.email.clone(), a.id.clone()));
+    out.sort_by_key(|a| (
+        match a.provider {
+            Provider::Claude => 0u8,
+            Provider::Codex => 1,
+            Provider::Gemini => 2,
+        },
+        a.email.clone(),
+        a.id.clone(),
+    ));
     out
 }
 
@@ -350,6 +363,10 @@ async fn fetch_one_with(client: &reqwest::Client, slot: &Slot, monitor: &Monitor
 
 async fn fetch_session(client: &reqwest::Client, slot: &Slot, monitor: &Monitor, ask_resets: bool, usage: &impl Usage) -> Result<Fetched, String> {
     let owned = monitor.connected(slot);
+    // Antigravity keyring-backed slots poll via `agy usage --json` directly without an OAuth JSON file.
+    if !owned && slot.is_antigravity() {
+        return observed_usage(usage, monitor, slot, "", None, Origin::Cli, ask_resets).await;
+    }
     let (token, account) = if owned {
         monitor.token(slot, client, None).await?
     } else {
@@ -392,6 +409,12 @@ async fn fetch_token(client: &reqwest::Client, slot: &Slot, provider: Provider, 
                 monitor_error: None, billing: u.billing, extra_usage: u.extra_usage }),
         Provider::Codex => codex::fetch(client, token, account, observe)
             .await.map(|u| Fetched { windows: u.windows, credits: u.credits, resets: Some(u.resets), resets_withheld: false, resets_refused: false,
+                monitor_error: None, billing: u.billing, extra_usage: None }),
+        Provider::Gemini if slot.is_antigravity() && token.is_empty() => gemini::fetch_antigravity(observe)
+            .await.map(|u| Fetched { windows: u.windows, credits: None, resets: Some(vec![]), resets_withheld: false, resets_refused: false,
+                monitor_error: None, billing: u.billing, extra_usage: None }),
+        Provider::Gemini => gemini::fetch(client, token, slot, observe)
+            .await.map(|u| Fetched { windows: u.windows, credits: None, resets: Some(vec![]), resets_withheld: false, resets_refused: false,
                 monitor_error: None, billing: u.billing, extra_usage: None }),
     }
 }

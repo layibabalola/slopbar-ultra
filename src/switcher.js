@@ -9,7 +9,7 @@ const { invoke } = window.__TAURI__.core;
 const { listen } = window.__TAURI__.event;
 observeFrontend("switcher");
 
-const PROVIDER_NAME = { claude: "Claude", codex: "Codex" };
+const PROVIDER_NAME = { claude: "Claude", codex: "Codex", gemini: "Gemini" };
 const $query = document.getElementById("query");
 const $results = document.getElementById("results");
 const $hint = document.getElementById("switcher-hint");

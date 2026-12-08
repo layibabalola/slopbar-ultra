@@ -20,17 +20,25 @@ pub fn action(provider: Provider, logout: bool) -> &'static str {
         (Provider::Claude, true) => "claude --setting-sources user auth logout",
         (Provider::Codex, false) => "codex login",
         (Provider::Codex, true) => "codex logout",
+        // Gemini CLI authenticates interactively on startup in the isolated GEMINI_CLI_HOME.
+        (Provider::Gemini, false) => "gemini",
+        (Provider::Gemini, true) => "gemini --version",
     }
 }
 
 pub fn blocked_environment(name: &str) -> bool {
     let name = name.to_ascii_uppercase();
-    ["CLAUDE_", "ANTHROPIC_", "CODEX_", "OPENAI_"]
+    ["CLAUDE_", "ANTHROPIC_", "CODEX_", "OPENAI_", "GEMINI_", "AGY_"]
         .iter()
         .any(|p| name.starts_with(p))
         || matches!(
             name.as_str(),
-            "CLAUDECODE" | "USE_LOCAL_OAUTH" | "USE_STAGING_OAUTH"
+            "CLAUDECODE"
+                | "USE_LOCAL_OAUTH"
+                | "USE_STAGING_OAUTH"
+                | "GOOGLE_CLOUD_PROJECT"
+                | "GOOGLE_APPLICATION_CREDENTIALS"
+                | "GOOGLE_API_KEY"
         )
 }
 
@@ -74,6 +82,7 @@ pub fn shell_script(provider: Provider, native: &str, action: &str, visible: boo
             format!("CLAUDE_CONFIG_DIR='{native}' CLAUDE_SECURESTORAGE_CONFIG_DIR='{native}'")
         }
         Provider::Codex => format!("CODEX_HOME='{native}'"),
+        Provider::Gemini => format!("GEMINI_CLI_HOME='{native}' GEMINI_FORCE_ENCRYPTED_FILE_STORAGE=false"),
     };
     let pause = if visible {
         "if [ \"$slopbar_login_status\" -ne 0 ]; then read -r -p 'Sign-in failed. Press Enter to close.'; fi; "
@@ -166,6 +175,10 @@ pub fn command_with(
                 Provider::Codex => {
                     c.env("CODEX_HOME", dir);
                 }
+                Provider::Gemini => {
+                    c.env("GEMINI_CLI_HOME", dir)
+                        .env("GEMINI_FORCE_ENCRYPTED_FILE_STORAGE", "false");
+                }
             }
             c.current_dir(dir);
             c
@@ -216,10 +229,11 @@ pub fn not_handed_off(dir: &Path) -> bool {
 /// never make startup cleanup revoke the same login now held by a CLI or monitor.
 pub fn handoff(dir: &Path, provider: Provider) -> std::io::Result<()> {
     write_owner(dir, provider, true)?;
-    let file = dir.join(match provider {
-        Provider::Claude => ".credentials.json",
-        Provider::Codex => "auth.json",
-    });
+    let file = match provider {
+        Provider::Claude => dir.join(".credentials.json"),
+        Provider::Codex => dir.join("auth.json"),
+        Provider::Gemini => dir.join(".gemini").join("oauth_creds.json"),
+    };
     // Deletion is best effort: the durable imported marker is the revocation guard.
     for _ in 0..3 {
         match std::fs::remove_file(&file) {
@@ -444,10 +458,11 @@ fn cleanup_with(
                 );
                 // Fail closed for old/exported folders or an unreadable protected
                 // store. Also defend against a pending folder holding a known token.
-                let credential = path.join(match provider {
-                    Provider::Claude => ".credentials.json",
-                    Provider::Codex => "auth.json",
-                });
+                let credential = match provider {
+                    Provider::Claude => path.join(".credentials.json"),
+                    Provider::Codex => path.join("auth.json"),
+                    Provider::Gemini => path.join(".gemini").join("oauth_creds.json"),
+                };
                 let safe = protected.is_some_and(|tokens| {
                     if !credential.exists() {
                         return std::fs::symlink_metadata(&credential)
@@ -467,6 +482,7 @@ fn cleanup_with(
                     let refresh = match provider {
                         Provider::Claude => data["claudeAiOauth"]["refreshToken"].as_str(),
                         Provider::Codex => data["tokens"]["refresh_token"].as_str(),
+                        Provider::Gemini => data["refresh_token"].as_str(),
                     };
                     refresh.is_some_and(|t| !tokens.contains(&(provider, t.to_owned())))
                 });

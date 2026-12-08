@@ -422,6 +422,11 @@ pub fn plan_label(acc: &AccountUsage) -> Option<String> {
         (Provider::Codex, "prolite") => "Pro 100".into(),
         (Provider::Codex, "pro") => "Pro 200".into(),
         (Provider::Codex, "promax") => "Pro 500".into(),
+        // Google Gemini / AI One & Code Assist tiers.
+        (Provider::Gemini, "pro") => "AI Pro".into(),
+        (Provider::Gemini, "ultra") => "AI Ultra".into(),
+        (Provider::Gemini, "standard") => "Standard".into(),
+        (Provider::Gemini, "enterprise") => "Enterprise".into(),
         (_, p) => { let mut c = p.chars(); c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default() }
     })
 }
@@ -437,6 +442,10 @@ pub fn list_price(acc: &AccountUsage) -> Option<f64> {
         (Provider::Codex, "Pro 100") => 100.0,
         (Provider::Codex, "Pro 200") => 200.0,
         (Provider::Codex, "Pro 500") => 500.0,
+        (Provider::Gemini, "AI Pro") => 20.0,
+        (Provider::Gemini, "AI Ultra") => 250.0,
+        (Provider::Gemini, "Standard") => 19.0,
+        (Provider::Gemini, "Enterprise") => 45.0,
         _ => return None,
     })
 }
@@ -886,6 +895,7 @@ pub fn billing_page(provider: Provider) -> &'static str {
     match provider {
         Provider::Claude => "https://claude.ai/settings/billing",
         Provider::Codex => "https://chatgpt.com/#settings/Account",
+        Provider::Gemini => "https://one.google.com/settings",
     }
 }
 
@@ -908,6 +918,7 @@ pub fn reference_plan(provider: Provider) -> &'static str {
     match provider {
         Provider::Claude => "Max 20x",
         Provider::Codex => "Pro 200",
+        Provider::Gemini => "AI Ultra",
     }
 }
 
@@ -915,14 +926,14 @@ pub fn reference_plan(provider: Provider) -> &'static str {
 /// different tiers adds up. Assumptions, since neither provider publishes absolute allowances:
 /// where the provider states the multiple, that multiple (Claude sells Max as 5x and 20x Pro's
 /// usage, so Pro = 1/20 and Max 5x = 1/4 of Max 20x); otherwise the list price ratio (ChatGPT
-/// Plus = 0.1, Pro 100 = 0.5 and Pro 500 = 2.5 of Pro 200).
+/// Plus = 0.1, Pro 100 = 0.5 and Pro 500 = 2.5 of Pro 200; Google AI Pro = 0.08 of AI Ultra).
 pub fn plan_weight(acc: &AccountUsage) -> Option<f64> {
     tier_weight(acc.provider, &plan_label(acc)?)
 }
 
 /// Every tier with a known weight (`plan_weight`): its provider, its name as `plan_label` gives it,
 /// and its weight. Each provider's weights differ, so a weight names its tier (`tier_of`).
-const TIER_WEIGHTS: [(Provider, &str, f64); 7] = [
+const TIER_WEIGHTS: [(Provider, &str, f64); 9] = [
     (Provider::Claude, "Pro", 0.05),
     (Provider::Claude, "Max 5x", 0.25),
     (Provider::Claude, "Max 20x", 1.0),
@@ -930,6 +941,8 @@ const TIER_WEIGHTS: [(Provider, &str, f64); 7] = [
     (Provider::Codex, "Pro 100", 0.5),
     (Provider::Codex, "Pro 200", 1.0),
     (Provider::Codex, "Pro 500", 2.5),
+    (Provider::Gemini, "AI Pro", 0.08),
+    (Provider::Gemini, "AI Ultra", 1.0),
 ];
 
 /// The weight of the provider's tier named `label` (`plan_label`), when it is known.

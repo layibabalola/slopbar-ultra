@@ -266,6 +266,7 @@ fn enabled(providers: &Providers, provider: Provider) -> bool {
     match provider {
         Provider::Claude => providers.claude,
         Provider::Codex => providers.codex,
+        Provider::Gemini => providers.gemini,
     }
 }
 
@@ -1191,7 +1192,7 @@ mod tests {
         for d in 0..21 {
             for h in [1, 9, 17] { refresh(&mut l, vec![], at("2026-11-02T00:00:00Z") + days(d) + hours(h)); }
         }
-        let codex_off = Providers { claude: true, codex: false };
+        let codex_off = Providers { claude: true, codex: false, gemini: false };
         observe(&mut l, &Snapshot::default(), &[], &[], &codex_off, at("2026-11-23T08:00:00Z"));
         assert_eq!((l.days["claude"].len(), l.days["codex"].len()), (22, 21));
         let load = summary(&l, &codex_off, at("2026-11-23T08:00:00Z"));
@@ -1452,7 +1453,7 @@ mod tests {
         assert_eq!(p.load.unwrap().providers["claude"].busiest["weekly"], 0.2);
         let odd = serde_json::json!({ "v": 2, "at": "2026-11-23T10:00:00Z", "future": true, "providers": {
             "claude": { "busiest": { "weekly": 0.123, "weekly_haiku": "x" }, "live": { "weekly": 1000 }, "tiers": ["Max 20x"], "weeks": 300, "measured": true, "uncounted": false },
-            "codex": { "busiest": { "weekly": -3 }, "uncounted": false }, "gemini": { "busiest": { "weekly": 0.5 } } } });
+            "codex": { "busiest": { "weekly": -3 }, "uncounted": false }, "bogus": { "busiest": { "weekly": 0.5 } } } });
         let load = Load::from_value(&odd).unwrap();
         assert_eq!(load.providers.keys().collect::<Vec<_>>(), ["claude"], "an unknown provider left out, a negative use is no use to rely on");
         let claude = &load.providers["claude"];
@@ -1708,7 +1709,7 @@ mod tests {
         used.providers.get_mut("codex").unwrap().busiest.insert("weekly".into(), 0.2);
         let advice = advise(&used, "DESK-1", &Peers::default(), &[], &Settings::default(), now);
         assert_eq!(advice.iter().map(|a| (a.provider, a.unit.as_str(), a.weeks_needed)).collect::<Vec<_>>(), [(Provider::Codex, "Pro 200", 4)]);
-        let off = Settings { providers: Providers { claude: true, codex: false }, ..Settings::default() };
+        let off = Settings { providers: Providers { claude: true, codex: false, gemini: false }, ..Settings::default() };
         assert!(advise(&used, "DESK-1", &Peers::default(), &[], &off, now).is_empty(), "a provider turned off is not shown");
     }
 

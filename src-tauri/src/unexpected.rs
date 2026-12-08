@@ -103,6 +103,7 @@ pub fn security_page(provider: Provider) -> &'static str {
     match provider {
         Provider::Claude => "https://claude.ai/settings",
         Provider::Codex => "https://chatgpt.com/#settings/Security",
+        Provider::Gemini => "https://myaccount.google.com/security",
     }
 }
 

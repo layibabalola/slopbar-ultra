@@ -12,7 +12,7 @@ observeFrontend("settings");
 document.documentElement.dataset.loading = "1";
 
 const REFRESH_OPTIONS = [1, 5, 15, 30];
-const PROVIDERS = [["claude", "Claude"], ["codex", "Codex"]];
+const PROVIDERS = [["claude", "Claude"], ["codex", "Codex"], ["gemini", "Gemini"]];
 /** A provider's name ("Claude") from its key ("claude"), as errorText takes it; "" when unknown. */
 const providerName = (key) => PROVIDERS.find(([p]) => p === key)?.[1] ?? "";
 const $ = (id) => document.getElementById(id);
@@ -160,7 +160,7 @@ function signInChips(p, a) {
   // Ended on the provider's fixed limit (`monitor_renewal`) reads as such, not as a rejection.
   const ended = a.monitor_renewal === "ended";
   const monitoring = !ended && a.monitor_connected && ["monitor_reconnect", "monitor_wrong_account", "monitor_uncertain"].includes(a.monitor_error ?? a.error);
-  const cli = p === "claude" ? "claude /login" : "codex login";
+  const cli = p === "claude" ? "claude /login" : p === "codex" ? "codex login" : "gemini";
   // The saved CLI sign-in of an account not in use that ended or ends soon: Use would stop the CLI.
   const ends = cliSignInText(a);
   return [
@@ -258,7 +258,7 @@ $("accounts").addEventListener("click", async (e) => {
   const revokeAll = e.target.closest("[data-revoke-all]");
   if (revokeAll) {
     const { revokeAll: provider, id, active } = revokeAll.dataset;
-    const cli = provider === "claude" ? "claude /logout" : "codex logout";
+    const cli = provider === "claude" ? "claude /logout" : provider === "codex" ? "codex logout" : "gemini";
     if (!confirm(t("revokeAllConfirm", { cli }))) return;
     // The saved CLI login is only offered for removal when the account is not in use.
     const removeSlot = !active && confirm(t("revokeAllRemoveSlot"));
@@ -554,7 +554,7 @@ function renderSubscriptions() {
         <div class="group">
           ${list.length ? list.map(subscriptionRow).join("") : `<div class="empty">${t("noAccounts")}</div>`}
         </div>
-        <p class="hint">${t(p === "claude" ? "subClaudeFree" : "subCodexFree")}</p>
+        <p class="hint">${t(p === "claude" ? "subClaudeFree" : p === "codex" ? "subCodexFree" : "subGeminiFree")}</p>
         ${p === "codex" && since ? `<p class="hint">${esc(t("subCodexLocal", { d: shortDate(since) }))}</p>` : ""}
       </div>`;
   }).join("") + spendCard());
@@ -970,6 +970,7 @@ async function render() {
 
   $("claude").checked = settings.providers.claude;
   $("codex").checked = settings.providers.codex;
+  $("gemini").checked = settings.providers.gemini;
   $("wsl-accounts").innerHTML = ["auto", "on", "off"].map((v) => `<option value="${v}">${t(`wsl_${v}`)}</option>`).join("");
   $("wsl-accounts").value = settings.wsl_accounts ?? "auto";
   $("signin-window").innerHTML = ["profile", "private", "system"].map((v) => `<option value="${v}">${t(`signinWindow_${v}`)}</option>`).join("");
@@ -1019,6 +1020,7 @@ $("language").addEventListener("change", (e) => update({ language: e.target.valu
 $("refresh").addEventListener("change", (e) => update({ refresh_minutes: Number(e.target.value) }));
 $("claude").addEventListener("change", (e) => update({ providers: { ...settings.providers, claude: e.target.checked } }));
 $("codex").addEventListener("change", (e) => update({ providers: { ...settings.providers, codex: e.target.checked } }));
+$("gemini").addEventListener("change", (e) => update({ providers: { ...settings.providers, gemini: e.target.checked } }));
 $("startup").addEventListener("change", (e) => update({ launch_at_login: e.target.checked }));
 $("auto-update").addEventListener("change", (e) => update({ auto_update: e.target.checked }));
 $("export-diagnostics").addEventListener("click", async () => {
@@ -1092,11 +1094,11 @@ function renderGuide() {
     <p class="hint guide-intro">${t("guideIntro")}</p>
     <ol class="guide-steps">
       ${guideStep(1, t("guideFindTitle"), list.length ? "done" : "todo",
-        `<p>${esc(list.length ? t("guideFound", { claude: count("claude"), codex: count("codex") }) : t("guideFoundNone"))}</p>`)}
+        `<p>${esc(list.length ? t("guideFound", { claude: count("claude"), codex: count("codex"), gemini: count("gemini") }) : t("guideFoundNone"))}</p>`)}
       ${guideStep(2, t("guideMonitorTitle"), list.length && !waiting.length ? "done" : "todo", `
         <p>${t("guideMonitorBody")} ${esc(list.length ? (waiting.length ? t("guideMonitorCount", { n: monitored.length, total: list.length }) : t("guideMonitorAll")) : "")}</p>
         ${waiting.length ? `<ul class="guide-accounts">${waiting.map((a) => `
-          <li><span class="logo ${a.provider}" role="img" aria-label="${a.provider === "claude" ? "Claude" : "Codex"}">${MARK[a.provider]}</span><span class="guide-name">${esc(name(a))}</span>
+          <li><span class="logo ${a.provider}" role="img" aria-label="${providerName(a.provider)}">${MARK[a.provider]}</span><span class="guide-name">${esc(name(a))}</span>
             <button class="btn" data-guide-monitor="${a.provider}" data-id="${esc(a.id)}" aria-label="${esc(t("onAccount", { action: t("monitorConnect"), name: name(a) }))}">${t("monitorConnect")}</button></li>`).join("")}</ul>` : ""}
         <p class="hint">${t(settings.auto_connect_monitoring ? "guideAutoOn" : "guideAutoOff")}</p>`)}
       ${guideStep(3, t("guideShareTitle"), settings.presence_folder || settings.presence_remote ? "done" : "optional", `
@@ -1694,7 +1696,7 @@ $("bulk-remove").addEventListener("click", async () => {
   await loadBulk();
   const list = bulk.lapsed.remove;
   if (!list.length) return;
-  const lines = list.map((a) => `• ${who(a)} (${a.provider === "claude" ? "Claude" : "Codex"}) — ${t("bulkEnded", { d: shortDay(a.ended) })}`);
+  const lines = list.map((a) => `• ${who(a)} (${providerName(a.provider)}) — ${t("bulkEnded", { d: shortDay(a.ended) })}`);
   if (!confirm(`${t("bulkRemoveConfirm", { n: list.length })}\n\n${lines.join("\n")}`)) return;
   $("bulk-remove").disabled = true;
   const result = await invoke("remove_lapsed_accounts").catch((err) => ({ removed: [], failed: [{ error: String(err) }] }));
@@ -1867,7 +1869,7 @@ function renderPins() {
     </div>`).join("") : `<div class="empty">${t("pinsNone")}</div>`;
   const choice = $("pin-account").value;
   $("pin-account").innerHTML = snapshot.accounts.map((a) =>
-    `<option value="${esc(a.provider)}|${esc(a.id)}">${a.provider === "claude" ? "Claude" : "Codex"} · ${esc(a.alias || a.email || t("unknownAccount"))}</option>`).join("");
+    `<option value="${esc(a.provider)}|${esc(a.id)}">${providerName(a.provider)} · ${esc(a.alias || a.email || t("unknownAccount"))}</option>`).join("");
   if (choice) $("pin-account").value = choice;
   $("pin-folder").placeholder = t("pinFolderPlaceholder");
   $("pin-save").disabled = !snapshot.accounts.length;

@@ -73,7 +73,7 @@ export function extraUsageLine(x) {
     : t("subExtraUsageNoLimit", { v: used });
 }
 
-const PROVIDER_NAME = { claude: "Claude", codex: "Codex" };
+const PROVIDER_NAME = { claude: "Claude", codex: "Codex", gemini: "Gemini" };
 const ago = (iso, now) => duration(Math.max(1, Math.round((now - new Date(iso)) / 60000)));
 
 /** How long before its end a saved CLI sign-in is said to end soon (`monitoring::WARN_DAYS`). */

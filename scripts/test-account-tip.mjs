@@ -441,4 +441,37 @@ test("an idle plan with no move and no reason to keep it says what the Advisor l
   assert.equal(adviceText(plan({ plan_kind: "organization", advised: { action: "cancel" } })), "");
 });
 
+test("Gemini accounts render provider name, desktop label, and Gemini window kinds", () => {
+  const acc = {
+    id: "antigravity:dev@example.invalid",
+    provider: "gemini",
+    email: "dev@example.invalid",
+    alias: null,
+    plan: "pro",
+    org: null,
+    active: true,
+    desktop: true,
+    sources: ["Windows"],
+    windows: [
+      { kind: "session", window_seconds: 18000, used_percent: 22, resets_at: iso(now + 4 * HOUR) },
+      { kind: "weekly", window_seconds: 604800, used_percent: 6, resets_at: iso(now + 6 * 24 * HOUR) },
+      { kind: "gemini_pro", window_seconds: 86400, used_percent: 40, resets_at: iso(now + 12 * HOUR) },
+    ],
+    credits: null,
+    resets: [],
+    error: null,
+    monitor_error: null,
+    stale: false,
+    fetched_at: iso(now - 60000),
+    monitor_connected: false,
+    remote: [],
+    overlap: [],
+  };
+  const tip = accountTip(acc, { now });
+  assert.match(tip, /Gemini · pro/);
+  assert.match(tip, /Session \(5h\): 22% used/);
+  assert.match(tip, /Weekly: 6% used/);
+  assert.match(tip, /Daily · Pro: 40% used/);
+});
+
 console.log(`${passed} account tooltip and sparkline checks passed`);

@@ -11,6 +11,9 @@
 //! - **The Codex app** runs the Codex CLI's own app server on `~/.codex`, so it shares the CLI's
 //!   `auth.json`: it is signed in to whatever the CLI on Windows is. Switching the CLI switches
 //!   it too, once the app reloads its sign-in (restarting it does).
+//! - **Antigravity** (Google's Gemini desktop app) writes `agy.onboarding.lastLoginUsername` into
+//!   `%APPDATA%\Antigravity\app_storage.json`. Only that key is read; the rest of the file is
+//!   never looked at. It matches a Gemini account by email.
 //!
 //! Neither app offers a supported way for another program to sign it in or out (Claude's
 //! `claude://` links open chats and sessions only), so switching the desktop app is a guided
@@ -35,6 +38,8 @@ pub enum Signed {
     ClaudeAccount(String),
     /// The Codex app shares the CLI's sign-in on Windows.
     SharesCli,
+    /// An Antigravity (Gemini desktop) account, by its signed-in email/username.
+    GeminiEmail(String),
 }
 
 /// Each provider's desktop app on this machine, when installed and readable.
@@ -42,6 +47,7 @@ pub enum Signed {
 pub struct Apps {
     pub claude: Option<Signed>,
     pub codex: Option<Signed>,
+    pub gemini: Option<Signed>,
     /// The Codex app is installed while `CODEX_HOME` points the CLI SlopBar reads elsewhere: the
     /// app keeps its own sign-in in `~/.codex`, which SlopBar does not see (`unseen`).
     pub codex_elsewhere: bool,
@@ -52,6 +58,7 @@ impl Apps {
         match provider {
             Provider::Claude => self.claude.as_ref(),
             Provider::Codex => self.codex.as_ref(),
+            Provider::Gemini => self.gemini.as_ref(),
         }
     }
 }
@@ -61,6 +68,7 @@ pub fn app_name(provider: Provider) -> &'static str {
     match provider {
         Provider::Claude => "Claude Desktop",
         Provider::Codex => "Codex app",
+        Provider::Gemini => "Antigravity",
     }
 }
 
@@ -121,7 +129,51 @@ fn codex_installed() -> bool {
         .unwrap_or(false)
 }
 
-/// Reads both apps. Cheap: one small file and a few directory checks.
+/// Where Antigravity Desktop keeps `app_storage.json`.
+fn antigravity_configs() -> Vec<PathBuf> {
+    let mut out = vec![];
+    if let Some(roaming) = std::env::var_os("APPDATA") {
+        out.push(PathBuf::from(roaming).join("Antigravity").join("app_storage.json"));
+    }
+    out
+}
+
+/// The account email/username Antigravity Desktop last signed in with, from its `app_storage.json`
+/// text. Only `agy.onboarding.lastLoginUsername` is read; every other key is ignored.
+pub fn antigravity_email_in(text: &str) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct Storage {
+        #[serde(rename = "agy.onboarding.lastLoginUsername")]
+        username: Option<String>,
+    }
+    let storage: Storage = serde_json::from_str(text).ok()?;
+    let email = storage.username?;
+    let email = email.trim();
+    (!email.is_empty()
+        && email.len() <= 254
+        && email.contains('@')
+        && !email.chars().any(|c| c.is_control() || c.is_whitespace()))
+    .then(|| email.to_string())
+}
+
+/// The email signed in to Antigravity Desktop on this Windows user profile, if readable.
+pub fn read_antigravity_email() -> Option<String> {
+    if !cfg!(windows) {
+        return None;
+    }
+    let newest = antigravity_configs()
+        .into_iter()
+        .filter_map(|p| Some((std::fs::metadata(&p).and_then(|m| m.modified()).ok()?, p)))
+        .max_by_key(|(at, _)| *at)?;
+    let text = std::fs::read_to_string(newest.1).ok()?;
+    antigravity_email_in(&text)
+}
+
+fn read_gemini() -> Option<Signed> {
+    read_antigravity_email().map(Signed::GeminiEmail)
+}
+
+/// Reads all desktop apps. Cheap: two small files and a few directory checks.
 pub fn read() -> Apps {
     if !cfg!(windows) {
         return Apps::default();
@@ -129,13 +181,19 @@ pub fn read() -> Apps {
     // With CODEX_HOME set, the CLI SlopBar sees may not use the home the app does.
     let shares = std::env::var_os("CODEX_HOME").is_none_or(|h| h.is_empty());
     let codex = codex_installed();
-    Apps { claude: read_claude(), codex: (shares && codex).then_some(Signed::SharesCli), codex_elsewhere: !shares && codex }
+    Apps {
+        claude: read_claude(),
+        codex: (shares && codex).then_some(Signed::SharesCli),
+        gemini: read_gemini(),
+        codex_elsewhere: !shares && codex,
+    }
 }
 
 /// The providers whose desktop app here is signed in to an account SlopBar does not have, as
-/// `apply` left `list`: Claude Desktop's account is no slot's (no account is marked `desktop`),
-/// or the Codex app keeps a sign-in SlopBar does not see (`Apps::codex_elsewhere`). Whatever the
-/// CLI here is signed in to, if anything. Use there cannot be counted (`machine_load`).
+/// `apply` left `list`: Claude Desktop's or Antigravity's account is no slot's (no account is
+/// marked `desktop`), or the Codex app keeps a sign-in SlopBar does not see
+/// (`Apps::codex_elsewhere`). Whatever the CLI here is signed in to, if anything. Use there cannot
+/// be counted (`machine_load`).
 pub fn unseen(list: &[AccountUsage], apps: &Apps) -> Vec<Provider> {
     let mut out = vec![];
     if matches!(apps.claude, Some(Signed::ClaudeAccount(_))) && !list.iter().any(|a| a.provider == Provider::Claude && a.desktop) {
@@ -143,6 +201,9 @@ pub fn unseen(list: &[AccountUsage], apps: &Apps) -> Vec<Provider> {
     }
     if apps.codex_elsewhere {
         out.push(Provider::Codex);
+    }
+    if matches!(apps.gemini, Some(Signed::GeminiEmail(_))) && !list.iter().any(|a| a.provider == Provider::Gemini && a.desktop) {
+        out.push(Provider::Gemini);
     }
     out
 }
@@ -157,6 +218,7 @@ fn matches(a: &AccountUsage, signed: &Signed) -> bool {
     match signed {
         Signed::ClaudeAccount(uuid) => a.provider == Provider::Claude && a.id.split(':').next() == Some(uuid.as_str()),
         Signed::SharesCli => on_windows(a),
+        Signed::GeminiEmail(email) => a.provider == Provider::Gemini && a.email.as_deref().is_some_and(|e| e.eq_ignore_ascii_case(email)),
     }
 }
 
@@ -238,6 +300,52 @@ pub const GUIDE_FOR: Duration = Duration::from_secs(15 * 60);
 /// How often the watch rereads the app's config.
 pub const GUIDE_EVERY: Duration = Duration::from_secs(5);
 
+/// Opens Antigravity Desktop on Windows (`%LOCALAPPDATA%\Programs\Antigravity\Antigravity.exe`)
+/// so the user can sign in with the target Google account.
+pub fn open_gemini() -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            let exe = PathBuf::from(local).join("Programs").join("Antigravity").join("Antigravity.exe");
+            if exe.is_file() {
+                return std::process::Command::new(exe)
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .spawn()
+                    .map(|_| ());
+            }
+        }
+        std::process::Command::new("rundll32.exe")
+            .args(["url.dll,FileProtocolHandler", "antigravity://"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map(|_| ())
+    }
+    #[cfg(not(windows))]
+    {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+}
+
+/// Waits (blocking) for Antigravity Desktop to report `email`. True once it does, false when
+/// `GUIDE_FOR` passes or `cancelled` says a newer switch took over.
+pub fn wait_for_gemini(email: &str, cancelled: &dyn Fn() -> bool) -> bool {
+    let started = Instant::now();
+    while started.elapsed() < GUIDE_FOR {
+        if cancelled() {
+            return false;
+        }
+        if let Some(Signed::GeminiEmail(current)) = read_gemini() {
+            if current.eq_ignore_ascii_case(email) {
+                return true;
+            }
+        }
+        std::thread::sleep(GUIDE_EVERY);
+    }
+    false
+}
+
 /// Waits (blocking) for Claude Desktop to report account `uuid`. True once it does, false when
 /// `GUIDE_FOR` passes or `cancelled` says a newer switch took over.
 pub fn wait_for_claude(uuid: &str, cancelled: &dyn Fn() -> bool) -> bool {
@@ -279,7 +387,7 @@ mod tests {
     #[test]
     fn same_account_marks_desktop_without_drift() {
         let mut list = vec![account(Provider::Claude, "u1:o1", "a@example.invalid", &["Windows"]), account(Provider::Claude, "u2:o2", "b@example.invalid", &[])];
-        apply(&mut list, &Apps { claude: Some(Signed::ClaudeAccount("u1".into())), codex: None, codex_elsewhere: false });
+        apply(&mut list, &Apps { claude: Some(Signed::ClaudeAccount("u1".into())), ..Default::default() });
         assert!(list[0].desktop && list[0].seats.is_none());
         assert!(!list[1].desktop);
     }
@@ -287,7 +395,7 @@ mod tests {
     #[test]
     fn different_accounts_flag_drift_on_both() {
         let mut list = vec![account(Provider::Claude, "u1:o1", "a@example.invalid", &["Windows"]), account(Provider::Claude, "u2:o2", "b@example.invalid", &[])];
-        apply(&mut list, &Apps { claude: Some(Signed::ClaudeAccount("u2".into())), codex: None, codex_elsewhere: false });
+        apply(&mut list, &Apps { claude: Some(Signed::ClaudeAccount("u2".into())), ..Default::default() });
         assert!(list[1].desktop && !list[0].desktop);
         let d = list[0].seats.clone().unwrap();
         assert_eq!((d.cli.as_deref(), d.desktop.as_deref()), (Some("a@example.invalid"), Some("b@example.invalid")));
@@ -297,14 +405,14 @@ mod tests {
     #[test]
     fn unknown_desktop_account_flags_the_cli_account() {
         let mut list = vec![account(Provider::Claude, "u1:o1", "a@example.invalid", &["Windows"])];
-        apply(&mut list, &Apps { claude: Some(Signed::ClaudeAccount("zz".into())), codex: None, codex_elsewhere: false });
+        apply(&mut list, &Apps { claude: Some(Signed::ClaudeAccount("zz".into())), ..Default::default() });
         assert_eq!(list[0].seats.as_ref().unwrap().desktop, None);
     }
 
     #[test]
     fn codex_app_follows_the_windows_cli() {
         let mut list = vec![account(Provider::Codex, "c1", "a@example.invalid", &["Windows"]), account(Provider::Codex, "c2", "b@example.invalid", &["WSL: Ubuntu"])];
-        apply(&mut list, &Apps { claude: None, codex: Some(Signed::SharesCli), codex_elsewhere: false });
+        apply(&mut list, &Apps { codex: Some(Signed::SharesCli), ..Default::default() });
         assert!(list[0].desktop && !list[1].desktop);
         assert!(list.iter().all(|a| a.seats.is_none()));
     }
@@ -313,7 +421,7 @@ mod tests {
     /// computer with no CLI sign-in on Windows (WSL only, or the desktop app only) too.
     #[test]
     fn a_desktop_app_on_an_account_slopbar_does_not_have_is_told_whatever_the_cli() {
-        let claude = |uuid: &str| Apps { claude: Some(Signed::ClaudeAccount(uuid.into())), codex: None, codex_elsewhere: false };
+        let claude = |uuid: &str| Apps { claude: Some(Signed::ClaudeAccount(uuid.into())), ..Default::default() };
         for sources in [&["Windows"][..], &["WSL: Ubuntu"], &[]] {
             let mut list = vec![account(Provider::Claude, "u1:o1", "a@example.invalid", sources)];
             apply(&mut list, &claude("zz"));
@@ -331,7 +439,7 @@ mod tests {
     #[test]
     fn a_wsl_organization_does_not_hide_the_windows_one() {
         let mut list = vec![account(Provider::Claude, "u1:o1", "a@example.invalid", &["WSL: Ubuntu"]), account(Provider::Claude, "u1:o2", "a@example.invalid", &["Windows"])];
-        apply(&mut list, &Apps { claude: Some(Signed::ClaudeAccount("u1".into())), codex: None, codex_elsewhere: false });
+        apply(&mut list, &Apps { claude: Some(Signed::ClaudeAccount("u1".into())), ..Default::default() });
         assert!(list[1].desktop && !list[0].desktop);
         assert!(list.iter().all(|a| a.seats.is_none()));
     }
@@ -339,7 +447,39 @@ mod tests {
     #[test]
     fn prefers_the_cli_organization_of_a_shared_account() {
         let mut list = vec![account(Provider::Claude, "u1:o1", "a@example.invalid", &[]), account(Provider::Claude, "u1:o2", "a@example.invalid", &["Windows"])];
-        apply(&mut list, &Apps { claude: Some(Signed::ClaudeAccount("u1".into())), codex: None, codex_elsewhere: false });
+        apply(&mut list, &Apps { claude: Some(Signed::ClaudeAccount("u1".into())), ..Default::default() });
         assert!(list[1].desktop && !list[0].desktop && list[1].seats.is_none());
+    }
+
+    #[test]
+    fn reads_only_antigravity_login_username() {
+        assert_eq!(
+            antigravity_email_in(r#"{"other":"secret","agy.onboarding.lastLoginUsername":"dev@example.invalid"}"#).as_deref(),
+            Some("dev@example.invalid")
+        );
+        assert_eq!(antigravity_email_in(r#"{"agy.onboarding.lastLoginUsername":""}"#), None);
+        assert_eq!(antigravity_email_in(r#"{"agy.onboarding.lastLoginUsername":"not-an-email"}"#), None);
+        assert_eq!(antigravity_email_in("{broken"), None);
+    }
+
+    #[test]
+    fn antigravity_marks_desktop_and_flags_drift() {
+        let mut list = vec![
+            account(Provider::Gemini, "sub-1", "a@example.invalid", &["Windows"]),
+            account(Provider::Gemini, "sub-2", "b@example.invalid", &[]),
+        ];
+        apply(&mut list, &Apps { gemini: Some(Signed::GeminiEmail("A@EXAMPLE.INVALID".into())), ..Default::default() });
+        assert!(list[0].desktop && list[0].seats.is_none());
+        assert!(!list[1].desktop);
+
+        apply(&mut list, &Apps { gemini: Some(Signed::GeminiEmail("b@example.invalid".into())), ..Default::default() });
+        assert!(list[1].desktop && !list[0].desktop);
+        let d = list[0].seats.as_ref().unwrap();
+        assert_eq!(d.app, "Antigravity");
+        assert_eq!((d.cli.as_deref(), d.desktop.as_deref()), (Some("a@example.invalid"), Some("b@example.invalid")));
+
+        let unseen_apps = Apps { gemini: Some(Signed::GeminiEmail("other@example.invalid".into())), ..Default::default() };
+        apply(&mut list, &unseen_apps);
+        assert_eq!(unseen(&list, &unseen_apps), [Provider::Gemini]);
     }
 }

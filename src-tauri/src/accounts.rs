@@ -26,15 +26,17 @@ use crate::sources::{self, Source};
 pub enum Provider {
     Claude,
     Codex,
+    Gemini,
 }
 
 impl Provider {
-    pub const ALL: [Provider; 2] = [Provider::Claude, Provider::Codex];
+    pub const ALL: [Provider; 3] = [Provider::Claude, Provider::Codex, Provider::Gemini];
 
     pub fn name(self) -> &'static str {
         match self {
             Provider::Claude => "Claude",
             Provider::Codex => "Codex",
+            Provider::Gemini => "Gemini",
         }
     }
 
@@ -42,6 +44,7 @@ impl Provider {
         match self {
             Provider::Claude => "claude",
             Provider::Codex => "codex",
+            Provider::Gemini => "gemini",
         }
     }
 }
@@ -56,10 +59,18 @@ pub struct Slot {
     pub org: Option<String>,
     /// Claude: `{ credentials: {claudeAiOauth, organizationUuid}, oauth_account }`.
     /// Codex: `{ auth: <auth.json> }`.
+    /// Gemini: `{ kind: "oauth", oauth_creds: <oauth_creds.json>, google_accounts: <google_accounts.json> }`
+    /// or `{ kind: "antigravity", email }` when authenticated via Antigravity's OS keyring.
     pub data: Value,
 }
 
 impl Slot {
+    /// Whether this Gemini slot is backed by Antigravity's OS keyring (polled via `agy usage --json`)
+    /// rather than a Gemini CLI `oauth_creds.json` file.
+    pub fn is_antigravity(&self) -> bool {
+        self.provider == Provider::Gemini && self.data["kind"].as_str() == Some("antigravity")
+    }
+
     /// Access token and, for Codex, the ChatGPT account id used for usage requests.
     pub fn access(&self) -> Option<(String, Option<String>)> {
         match self.provider {
@@ -73,6 +84,10 @@ impl Slot {
                     tokens["access_token"].as_str()?.to_string(),
                     tokens["account_id"].as_str().map(String::from),
                 ))
+            }
+            Provider::Gemini => {
+                let token = self.data["oauth_creds"]["access_token"].as_str()?;
+                (!token.is_empty()).then(|| (token.to_string(), None))
             }
         }
     }
@@ -102,31 +117,35 @@ impl Slot {
                     ..Default::default()
                 }
             }
+            Provider::Gemini => Default::default(),
         }
     }
 
-    /// Whether the saved access token has certainly expired (Claude records its expiry).
+    /// Whether the saved access token has certainly expired (Claude and Gemini record their expiry).
     pub fn expired(&self) -> bool {
         match self.provider {
             Provider::Claude => self.data["credentials"]["claudeAiOauth"]["expiresAt"]
                 .as_i64()
                 .is_some_and(|ms| ms < chrono::Utc::now().timestamp_millis()),
             Provider::Codex => false,
+            Provider::Gemini => self.data["oauth_creds"]["expiry_date"]
+                .as_i64()
+                .is_some_and(|ms| ms < chrono::Utc::now().timestamp_millis()),
         }
     }
 
     /// When this saved sign-in ends: the date the provider set when it was made, which renewing
     /// never moves (Claude ends every sign-in about 30 days after it is made; Claude Code saves the
     /// date as `refreshTokenExpiresAt`, in milliseconds). None when the login does not say (Codex,
-    /// or a login saved by an older Claude Code), or says something no sign-in could mean: a zero,
-    /// seconds instead of milliseconds, or a date years away, which would otherwise mark every
-    /// account's sign-in as ended.
+    /// Gemini, or a login saved by an older Claude Code), or says something no sign-in could mean:
+    /// a zero, seconds instead of milliseconds, or a date years away, which would otherwise mark
+    /// every account's sign-in as ended.
     pub fn ends_at(&self) -> Option<chrono::DateTime<chrono::Utc>> {
         let at = match self.provider {
             Provider::Claude => self.data["credentials"]["claudeAiOauth"]["refreshTokenExpiresAt"]
                 .as_i64()
                 .and_then(chrono::DateTime::from_timestamp_millis)?,
-            Provider::Codex => return None,
+            Provider::Codex | Provider::Gemini => return None,
         };
         let earliest = chrono::DateTime::from_timestamp(1_704_067_200, 0)?; // 2024-01-01
         (at >= earliest && at <= chrono::Utc::now() + chrono::Duration::days(400)).then_some(at)
@@ -249,6 +268,75 @@ pub fn read_login(provider: Provider, source: &Source, known: &[Slot]) -> Option
             let auth = read_json(&source.codex_dir().join("auth.json"))?;
             codex_slot(auth)
         }
+        Provider::Gemini => {
+            if let Some(creds) = read_json(&source.gemini_dir().join("oauth_creds.json")) {
+                let accounts = read_json(&source.gemini_dir().join("google_accounts.json"));
+                return gemini_slot(creds, accounts);
+            }
+            // When Gemini CLI's oauth_creds.json is absent on the default Windows home, discover
+            // the signed-in Antigravity account if `agy` CLI and Antigravity Desktop are present.
+            if source.distro.is_none() && source.gemini_dir.is_none() && crate::cli::find_antigravity().is_some() {
+                if let Some(email) = crate::desktop_apps::read_antigravity_email() {
+                    // Never shadow or overwrite an existing Gemini CLI OAuth slot for the same email.
+                    if !known.iter().any(|s| {
+                        s.provider == Provider::Gemini
+                            && !s.is_antigravity()
+                            && s.email.as_deref().is_some_and(|e| e.eq_ignore_ascii_case(&email))
+                    }) {
+                        return Some(antigravity_slot(&email));
+                    }
+                }
+            }
+            None
+        }
+    }
+}
+
+pub(crate) fn gemini_slot(creds: Value, accounts: Option<Value>) -> Option<Slot> {
+    let token = creds["access_token"].as_str().filter(|s| !s.is_empty());
+    let refresh = creds["refresh_token"].as_str().filter(|s| !s.is_empty());
+    if token.is_none() && refresh.is_none() {
+        return None;
+    }
+    let claims = creds["id_token"].as_str().and_then(jwt_claims).unwrap_or(Value::Null);
+    let email = claims["email"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .or_else(|| accounts.as_ref().and_then(|a| a["active"].as_str()).filter(|s| !s.is_empty()))
+        .map(String::from);
+    let org = claims["hd"].as_str().filter(|s| !s.is_empty()).map(String::from);
+    let id = claims["sub"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .or_else(|| email.as_deref().map(|e| e.to_ascii_lowercase()))
+        .unwrap_or_else(|| format!("token:{}", stable_hash(refresh.or(token).unwrap_or(""))));
+    Some(Slot {
+        id,
+        provider: Provider::Gemini,
+        email,
+        plan: None,
+        org,
+        data: json!({
+            "kind": "oauth",
+            "oauth_creds": creds,
+            "google_accounts": accounts.unwrap_or(Value::Null),
+        }),
+    })
+}
+
+pub(crate) fn antigravity_slot(email: &str) -> Slot {
+    let trimmed = email.trim();
+    Slot {
+        id: format!("antigravity:{}", trimmed.to_ascii_lowercase()),
+        provider: Provider::Gemini,
+        email: Some(trimmed.to_string()),
+        plan: None,
+        org: None,
+        data: json!({
+            "kind": "antigravity",
+            "email": trimmed,
+        }),
     }
 }
 
@@ -323,6 +411,33 @@ fn write_login(slot: &Slot, source: &Source) -> std::io::Result<()> {
             Ok(())
         }
         Provider::Codex => write_json(&source.codex_dir().join("auth.json"), &slot.data["auth"]),
+        Provider::Gemini => {
+            if slot.is_antigravity() {
+                return Err(std::io::Error::other("antigravity_guided_switch"));
+            }
+            let dir = source.gemini_dir();
+            std::fs::create_dir_all(&dir)?;
+            write_json(&dir.join("oauth_creds.json"), &slot.data["oauth_creds"])?;
+            if let Some(email) = &slot.email {
+                let accounts_path = dir.join("google_accounts.json");
+                let mut accounts = read_json(&accounts_path).unwrap_or_else(|| json!({ "old": [] }));
+                if let Some(prev) = accounts["active"].as_str().map(String::from) {
+                    if !prev.eq_ignore_ascii_case(email) {
+                        let old = accounts["old"].as_array_mut();
+                        if let Some(arr) = old {
+                            if !arr.iter().any(|v| v.as_str().is_some_and(|s| s.eq_ignore_ascii_case(&prev))) {
+                                arr.push(Value::String(prev));
+                            }
+                        } else {
+                            accounts["old"] = json!([prev]);
+                        }
+                    }
+                }
+                accounts["active"] = Value::String(email.clone());
+                let _ = write_json(&accounts_path, &accounts);
+            }
+            Ok(())
+        }
     }
 }
 
@@ -331,6 +446,7 @@ fn installed(provider: Provider, source: &Source) -> bool {
     match provider {
         Provider::Claude => source.claude_dir().is_dir(),
         Provider::Codex => source.codex_dir().is_dir(),
+        Provider::Gemini => source.gemini_dir().is_dir(),
     }
 }
 
@@ -618,6 +734,7 @@ pub fn switch(sources: &[Source], provider: Provider, id: &str) -> Result<(), St
             let dir = match provider {
                 Provider::Claude => source.claude_dir(),
                 Provider::Codex => source.codex_dir(),
+                Provider::Gemini => source.gemini_dir(),
             };
             std::fs::create_dir_all(&dir).and_then(|_| write_login(&target, source)).map_err(|e| format!("{}: {e}", source.label))?;
             written += 1;
@@ -667,6 +784,7 @@ fn profile_source(dir: &Path) -> Source {
         home: dir.to_owned(),
         claude_dir: Some(dir.to_owned()),
         codex_dir: Some(dir.to_owned()),
+        gemini_dir: Some(dir.join(".gemini")),
         distro: None,
         native_home: dir.to_string_lossy().into_owned(),
     }
@@ -688,14 +806,15 @@ pub fn login_at(provider: Provider, dir: &Path) -> Option<String> {
 
 /// The file in a profile that holds its login.
 pub fn profile_login_file(provider: Provider, dir: &Path) -> PathBuf {
-    dir.join(match provider {
-        Provider::Claude => ".credentials.json",
-        Provider::Codex => "auth.json",
-    })
+    match provider {
+        Provider::Claude => dir.join(".credentials.json"),
+        Provider::Codex => dir.join("auth.json"),
+        Provider::Gemini => dir.join(".gemini").join("oauth_creds.json"),
+    }
 }
 
-/// When a login was issued, to tell two copies of one account's login apart: Claude records its
-/// access token's expiry, Codex when it last renewed.
+/// When a login was issued, to tell two copies of one account's login apart: Claude and Gemini
+/// record their access token's expiry, Codex when it last renewed.
 fn issued(slot: &Slot) -> Option<i64> {
     match slot.provider {
         Provider::Claude => slot.data["credentials"]["claudeAiOauth"]["expiresAt"].as_i64(),
@@ -703,6 +822,7 @@ fn issued(slot: &Slot) -> Option<i64> {
             .as_str()
             .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
             .map(|t| t.timestamp_millis()),
+        Provider::Gemini => slot.data["oauth_creds"]["expiry_date"].as_i64(),
     }
 }
 
@@ -710,6 +830,7 @@ fn refresh_token(slot: &Slot) -> Option<&str> {
     match slot.provider {
         Provider::Claude => slot.data["credentials"]["claudeAiOauth"]["refreshToken"].as_str(),
         Provider::Codex => slot.data["auth"]["tokens"]["refresh_token"].as_str(),
+        Provider::Gemini => slot.data["oauth_creds"]["refresh_token"].as_str(),
     }
 }
 
@@ -753,6 +874,14 @@ fn write_profile(slot: &Slot, dir: &Path) -> std::io::Result<()> {
             let config = dir.join("config.toml");
             if !config.exists() {
                 std::fs::write(config, "cli_auth_credentials_store = \"file\"\n")?;
+            }
+        }
+        Provider::Gemini => {
+            let gdir = dir.join(".gemini");
+            std::fs::create_dir_all(&gdir)?;
+            let settings = gdir.join("settings.json");
+            if !settings.exists() {
+                write_json(&settings, &json!({ "security": { "auth": { "selectedType": "oauth-personal" } } }))?;
             }
         }
     }
@@ -942,6 +1071,17 @@ pub fn start_login_observed(provider: Provider, sources: &[Source], diagnostics:
         return Err("monitor_storage".into());
     }
 
+    if provider == Provider::Gemini {
+        let gdir = dir.join(".gemini");
+        let ok = std::fs::create_dir_all(&gdir).is_ok()
+            && write_json(&gdir.join("settings.json"), &json!({ "security": { "auth": { "selectedType": "oauth-personal" } } })).is_ok();
+        if !ok {
+            if let Some(d) = &diagnostics { d.login(LoginStage::Prepare, false, source.distro.is_some(), None, 0); }
+            let _ = std::fs::remove_dir_all(&dir);
+            return Err("monitor_storage".into());
+        }
+    }
+
     let prepared = crate::login::prepare(&dir, provider, cmd);
     if let Some(d) = &diagnostics { d.login(LoginStage::Prepare, prepared.is_ok(), source.distro.is_some(), None, 0); }
     if prepared.is_err() {
@@ -954,6 +1094,7 @@ pub fn start_login_observed(provider: Provider, sources: &[Source], diagnostics:
         home: dir.clone(),
         claude_dir: Some(dir.clone()),
         codex_dir: Some(dir.clone()),
+        gemini_dir: Some(dir.join(".gemini")),
         distro: source.distro.clone(),
         native_home: source.native_home.clone(),
     };
@@ -1219,7 +1360,7 @@ impl LoginJob {
         }
         let old = std::mem::replace(&mut self.dir, dir.clone());
         self.native = format!("{}/{name}", start.source.native_home);
-        self.source = Source { home: dir.clone(), claude_dir: Some(dir.clone()), codex_dir: Some(dir), ..self.source.clone() };
+        self.source = Source { home: dir.clone(), claude_dir: Some(dir.clone()), codex_dir: Some(dir.clone()), gemini_dir: Some(dir.join(".gemini")), ..self.source.clone() };
         remove_when_free(old);
         let started = start.spawn(&self.dir, &self.native);
         let ok = started.is_ok();
@@ -1348,7 +1489,7 @@ mod login_source_tests {
     use super::*;
 
     fn source(label: &str) -> Source {
-        Source { label: label.into(), home: PathBuf::from(label), claude_dir: None, codex_dir: None, distro: None, native_home: label.into() }
+        Source { label: label.into(), home: PathBuf::from(label), claude_dir: None, codex_dir: None, gemini_dir: None, distro: None, native_home: label.into() }
     }
 
     /// A CLI on PATH (or in WSL) is where sign-ins ran before the installers' folders and the
@@ -1826,5 +1967,42 @@ mod profile_tests {
         save_slot_in(&vault.0, &claude("SYNTH-REFRESH-LATEST", 3_000)).unwrap();
         assert_eq!(files(&vault.0).len(), 1);
         assert_eq!(stored(&vault.0, &claude("x", 0)).as_deref(), Some("SYNTH-REFRESH-LATEST"));
+    }
+
+    #[test]
+    fn gemini_oauth_slot_round_trips_and_writes_login_and_profile() {
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(r#"{"sub":"synth-google-sub","email":"dev@example.invalid","hd":"example.invalid"}"#);
+        let id_token = format!("eyJhbGciOiJSUzI1NiJ9.{payload}.sig");
+        let creds = json!({
+            "access_token": "synth-gemini-access",
+            "refresh_token": "synth-gemini-refresh",
+            "id_token": id_token,
+            "expiry_date": chrono::Utc::now().timestamp_millis() + 3_600_000,
+        });
+        let slot = gemini_slot(creds.clone(), Some(json!({ "active": "fallback@example.invalid" }))).unwrap();
+        assert_eq!(slot.provider, Provider::Gemini);
+        assert_eq!(slot.id, "synth-google-sub");
+        assert_eq!(slot.email.as_deref(), Some("dev@example.invalid"));
+        assert_eq!(slot.org.as_deref(), Some("example.invalid"));
+        assert!(!slot.is_antigravity());
+        assert!(!slot.expired());
+        assert_eq!(slot.access(), Some(("synth-gemini-access".into(), None)));
+        assert_eq!(refresh_token(&slot), Some("synth-gemini-refresh"));
+
+        let dir = TempDir::new();
+        write_profile(&slot, &dir.0).unwrap();
+        assert!(profile_login_file(Provider::Gemini, &dir.0).is_file());
+        assert!(dir.0.join(".gemini").join("settings.json").is_file());
+        let accounts_json = read_json(&dir.0.join(".gemini").join("google_accounts.json")).unwrap();
+        assert_eq!(accounts_json["active"], "dev@example.invalid");
+        let read_back = read_login(Provider::Gemini, &profile_source(&dir.0), &[]).unwrap();
+        assert_eq!(read_back.id, "synth-google-sub");
+        assert_eq!(read_back.email.as_deref(), Some("dev@example.invalid"));
+
+        let agy = antigravity_slot("agy-user@example.invalid");
+        assert!(agy.is_antigravity());
+        assert_eq!(agy.id, "antigravity:agy-user@example.invalid");
+        assert!(write_login(&agy, &profile_source(&dir.0)).is_err());
     }
 }

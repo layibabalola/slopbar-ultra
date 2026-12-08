@@ -50,10 +50,18 @@ const CLAUDE_CODE: Cli = Cli {
 /// Codex's CLI (its app server's `account/login/start`).
 const CODEX_CLI: Cli = Cli { hosts: &["auth.openai.com"], paths: &["/oauth/authorize"], client: "app_EMoamEEZ73f0CkXaXp7hrann" };
 
+/// Gemini CLI (`@google/gemini-cli` Google OAuth2).
+const GEMINI_CLI: Cli = Cli {
+    hosts: &["accounts.google.com"],
+    paths: &["/o/oauth2/v2/auth", "/o/oauth2/auth"],
+    client: "681255809395-oo8ft2oprdrnp9e3aqf6av3hmdib135j.apps.googleusercontent.com",
+};
+
 fn cli(provider: Provider) -> &'static Cli {
     match provider {
         Provider::Claude => &CLAUDE_CODE,
         Provider::Codex => &CODEX_CLI,
+        Provider::Gemini => &GEMINI_CLI,
     }
 }
 
@@ -411,12 +419,17 @@ impl Skipped {
 pub struct OwnReadings {
     pub claude: bool,
     pub codex: bool,
+    pub gemini: bool,
     pub rotate: Vec<String>,
 }
 
 impl OwnReadings {
     pub fn uses(&self, provider: Provider, id: &str) -> bool {
-        let auto = match provider { Provider::Claude => self.claude, Provider::Codex => self.codex };
+        let auto = match provider {
+            Provider::Claude => self.claude,
+            Provider::Codex => self.codex,
+            Provider::Gemini => self.gemini,
+        };
         auto || self.rotate.iter().any(|k| *k == format!("{}:{id}", provider.key()))
     }
 }

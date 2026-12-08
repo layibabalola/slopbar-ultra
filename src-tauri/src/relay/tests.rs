@@ -767,7 +767,7 @@ fn another_computers_accounts_in_use_are_shown_only_as_this_computer_knows_them(
 #[test]
 fn only_accounts_this_computer_knows_are_relayed_and_covered_monitoring_is_left_to_shared_readings() {
     let machine = crate::bulk::Machine { id: "id-desk".into(), name: "DESK".into(), host: "desk".into() };
-    let offer = Offer { machine, plan: vec![], own: OwnReadings { claude: false, codex: true, rotate: vec!["claude:rotated".into()] }, in_use: vec![] };
+    let offer = Offer { machine, plan: vec![], own: OwnReadings { claude: false, codex: true, gemini: false, rotate: vec!["claude:rotated".into()] }, in_use: vec![] };
     let step = |kind: crate::bulk::Kind, provider: Provider, id: &str, email: Option<&str>| crate::bulk::Step {
         kind, target: crate::bulk::Target { provider, id: id.into(), account: email.map(Into::into), ended: None }, email: email.map(Into::into), machine: None,
     };
