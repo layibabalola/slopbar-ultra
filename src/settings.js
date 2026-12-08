@@ -12,7 +12,7 @@ observeFrontend("settings");
 document.documentElement.dataset.loading = "1";
 
 const REFRESH_OPTIONS = [1, 5, 15, 30];
-const PROVIDERS = [["claude", "Claude"], ["codex", "Codex"], ["gemini", "Gemini"]];
+const PROVIDERS = [["gemini", "Gemini"], ["claude", "Claude"], ["codex", "Codex"]];
 /** A provider's name ("Claude") from its key ("claude"), as errorText takes it; "" when unknown. */
 const providerName = (key) => PROVIDERS.find(([p]) => p === key)?.[1] ?? "";
 const $ = (id) => document.getElementById(id);

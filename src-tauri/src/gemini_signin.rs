@@ -105,10 +105,14 @@ pub fn start(
     email: Option<&str>,
     open: impl FnOnce(&str) -> Result<(), String>,
 ) -> Result<Started, String> {
-    let (client_id, client_secret) = crate::cli::gemini_oauth_client();
-    // Google's installed-app OAuth client for Gemini CLI requires its client_secret during
-    // token exchange; fail fast with "CLI not found" rather than opening a consent tab that
-    // cannot complete if @google/gemini-cli (or GEMINI_OAUTH_CLIENT_SECRET) is not present.
+    let (mut client_id, mut client_secret) = crate::cli::gemini_oauth_client();
+    // Auto-install `@google/gemini-cli` if missing so Google's installed-app OAuth client_secret
+    // is available on any machine in the fleet without manual setup.
+    if client_secret.is_none() && client_id == crate::cli::DEFAULT_GEMINI_CLIENT_ID {
+        if crate::cli::ensure_gemini_cli() {
+            (client_id, client_secret) = crate::cli::gemini_oauth_client();
+        }
+    }
     if client_secret.is_none() && client_id == crate::cli::DEFAULT_GEMINI_CLIENT_ID {
         return Err("CLI not found".into());
     }

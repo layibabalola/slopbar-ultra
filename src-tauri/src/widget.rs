@@ -346,7 +346,7 @@ pub fn view(snap: &Snapshot, toast: Option<&str>, health_problems: usize, texts:
     } else if let Some(toast) = toast {
         vec![Item::Text { text: toast.to_string(), dim: false }]
     } else {
-        Provider::ALL
+        [Provider::Gemini, Provider::Claude, Provider::Codex]
             .iter()
             .filter_map(|&p| {
                 snap.accounts

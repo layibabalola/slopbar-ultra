@@ -252,6 +252,19 @@ fn extract_gemini_oauth_from_places(places: &Places) -> Option<(String, Option<S
     if let Some(roaming) = &places.roaming {
         roots.push(roaming.join("npm").join("node_modules"));
     }
+    if let Some(pf) = std::env::var_os("ProgramFiles").map(PathBuf::from) {
+        roots.push(pf.join("nodejs").join("node_modules"));
+    }
+    if let Some(home) = &places.home {
+        if let Ok(entries) = std::fs::read_dir(home.join("tools")) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() && p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("node")) {
+                    roots.push(p.join("node_modules"));
+                }
+            }
+        }
+    }
     for root in roots {
         let candidates = [
             root.join("@google").join("gemini-cli").join("node_modules").join("@google").join("gemini-cli-core").join("dist").join("src").join("code_assist").join("oauth2.js"),
@@ -264,25 +277,115 @@ fn extract_gemini_oauth_from_places(places: &Places) -> Option<(String, Option<S
                 }
             }
         }
+        // Newer `@google/gemini-cli` releases bundle code into `bundle/chunk-*.js` and `bundle/gemini.js`.
+        let bundle = root.join("@google").join("gemini-cli").join("bundle");
+        if let Ok(entries) = std::fs::read_dir(&bundle) {
+            let mut files: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_file() && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("js")))
+                .collect();
+            files.sort();
+            for path in files {
+                if let Ok(text) = std::fs::read_to_string(&path) {
+                    if text.contains("OAUTH_CLIENT_ID") {
+                        if let Some(pair) = parse_gemini_oauth_js(&text) {
+                            return Some(pair);
+                        }
+                    }
+                }
+            }
+        }
     }
     None
 }
 
 pub(crate) fn parse_gemini_oauth_js(text: &str) -> Option<(String, Option<String>)> {
     fn extract_const(text: &str, name: &str) -> Option<String> {
-        let at = text.find(name)?;
-        let rest = &text[at + name.len()..];
-        let eq = rest.find('=')?;
-        let after = rest[eq + 1..].trim_start();
-        let quote = after.chars().next().filter(|c| *c == '\'' || *c == '"')?;
-        let inner = &after[1..];
-        let end = inner.find(quote)?;
-        let val = inner[..end].trim();
-        (!val.is_empty()).then(|| val.to_string())
+        for (at, _) in text.match_indices(name) {
+            let rest = text[at + name.len()..].trim_start();
+            let Some(after_eq) = rest.strip_prefix('=') else { continue };
+            let after = after_eq.trim_start();
+            let Some(quote) = after.chars().next().filter(|c| *c == '\'' || *c == '"') else { continue };
+            let inner = &after[1..];
+            let Some(end) = inner.find(quote) else { continue };
+            let val = inner[..end].trim();
+            if !val.is_empty() {
+                return Some(val.to_string());
+            }
+        }
+        None
     }
     let id = extract_const(text, "OAUTH_CLIENT_ID")?;
     let secret = extract_const(text, "OAUTH_CLIENT_SECRET");
     Some((id, secret))
+}
+
+/// Finds `npm` (`npm.cmd` / `npm.exe`) on Windows PATH or common Node install folders.
+fn find_npm(places: &Places) -> Option<PathBuf> {
+    let mut dirs: Vec<PathBuf> = places.path.clone();
+    if let Some(pf) = std::env::var_os("ProgramFiles").map(PathBuf::from) {
+        dirs.push(pf.join("nodejs"));
+    }
+    if let Some(local) = &places.local {
+        dirs.push(local.join("Programs").join("nodejs"));
+    }
+    if let Some(home) = &places.home {
+        if let Ok(entries) = std::fs::read_dir(home.join("tools")) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() && p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("node")) {
+                    dirs.push(p);
+                }
+            }
+        }
+    }
+    let mut seen = HashSet::new();
+    for dir in dirs {
+        if !seen.insert(key(&dir)) || !dir.is_dir() {
+            continue;
+        }
+        if let Some(exe) = in_dir(&dir, "npm", &places.pathext) {
+            return Some(exe);
+        }
+    }
+    None
+}
+
+/// Ensures `@google/gemini-cli` is installed on this machine when Gemini OAuth credentials are not
+/// yet discoverable, running `npm install -g @google/gemini-cli` silently once if `npm` is present.
+pub fn ensure_gemini_cli() -> bool {
+    if gemini_oauth_client().1.is_some() {
+        return true;
+    }
+    static INSTALL_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    let _guard = INSTALL_LOCK.get_or_init(|| std::sync::Mutex::new(())).lock().unwrap_or_else(|e| e.into_inner());
+    if gemini_oauth_client().1.is_some() {
+        return true;
+    }
+    let places = Places::current();
+    let Some(npm) = find_npm(&places) else {
+        return false;
+    };
+    let mut cmd = if npm.extension().is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat")) {
+        let mut c = crate::sources::command(&cmd_exe().to_string_lossy());
+        c.args(["/c", &npm.to_string_lossy(), "install", "-g", "@google/gemini-cli"]);
+        c
+    } else {
+        let mut c = crate::sources::command(&npm.to_string_lossy());
+        c.args(["install", "-g", "@google/gemini-cli"]);
+        c
+    };
+    if let Some(parent) = npm.parent() {
+        let mut path = parent.as_os_str().to_os_string();
+        if let Some(existing) = std::env::var_os("PATH") {
+            path.push(SEPARATOR);
+            path.push(existing);
+        }
+        cmd.env("PATH", path);
+    }
+    let _ = crate::sources::output_within(&mut cmd, std::time::Duration::from_secs(180));
+    gemini_oauth_client().1.is_some()
 }
 
 fn launch_in(provider: Provider, places: &Places, extra_ca: bool) -> Launch {

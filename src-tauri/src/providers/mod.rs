@@ -208,9 +208,9 @@ pub async fn fetch_all(
     // A stable order: switching accounts must not reshuffle the list.
     out.sort_by_key(|a| (
         match a.provider {
-            Provider::Claude => 0u8,
-            Provider::Codex => 1,
-            Provider::Gemini => 2,
+            Provider::Gemini => 0u8,
+            Provider::Claude => 1,
+            Provider::Codex => 2,
         },
         a.email.clone(),
         a.id.clone(),
