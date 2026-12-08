@@ -105,14 +105,9 @@ pub fn start(
     email: Option<&str>,
     open: impl FnOnce(&str) -> Result<(), String>,
 ) -> Result<Started, String> {
-    let (mut client_id, mut client_secret) = crate::cli::gemini_oauth_client();
-    // Auto-install `@google/gemini-cli` if missing so Google's installed-app OAuth client_secret
-    // is available on any machine in the fleet without manual setup.
-    if client_secret.is_none() && client_id == crate::cli::DEFAULT_GEMINI_CLIENT_ID {
-        if crate::cli::ensure_gemini_cli() {
-            (client_id, client_secret) = crate::cli::gemini_oauth_client();
-        }
-    }
+    let (client_id, client_secret) = crate::cli::gemini_oauth_client();
+    // Never run a multi-minute npm install synchronously inside a sign-in start (which would
+    // breach RelayStart's 40s/60s timeout); startup background preflight installs @google/gemini-cli.
     if client_secret.is_none() && client_id == crate::cli::DEFAULT_GEMINI_CLIENT_ID {
         return Err("CLI not found".into());
     }
@@ -181,8 +176,12 @@ fn serve_and_exchange(
                 if cancelled.load(Ordering::SeqCst) {
                     return false;
                 }
-                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-                let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                // Winsock2 inherits FIONBIO (non-blocking) from the listener onto accepted sockets.
+                // Restore blocking mode before reading so SSH-tunneled requests that arrive a few
+                // milliseconds after TCP accept never fail with WSAEWOULDBLOCK.
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
                 let Some(target) = read_request_target(&stream) else {
                     write_http(&mut stream, "400 Bad Request", "text/plain; charset=utf-8", "Bad request");
                     continue;
@@ -406,10 +405,12 @@ mod tests {
         std::io::Read::read_to_string(&mut probe, &mut reply).unwrap();
         assert!(reply.starts_with("HTTP/1.1 404"));
 
-        // Send the OAuth callback with matching state.
+        // Send the OAuth callback with matching state, simulating SSH tunnel latency between TCP
+        // accept and the HTTP request arriving (Winsock2 FIONBIO inheritance regression test).
         let parsed = url::Url::parse(&captured_url).unwrap();
         let state = parsed.query_pairs().find(|(k, _)| k == "state").unwrap().1.into_owned();
         let mut cb = TcpStream::connect((Ipv4Addr::LOCALHOST, started.port)).unwrap();
+        std::thread::sleep(Duration::from_millis(120));
         cb.write_all(format!("GET /oauth2callback?code=synth-code-99&state={state} HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n").as_bytes()).unwrap();
         let mut cb_reply = String::new();
         std::io::Read::read_to_string(&mut cb, &mut cb_reply).unwrap();

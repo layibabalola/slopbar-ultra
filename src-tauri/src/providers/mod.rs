@@ -342,6 +342,21 @@ async fn fetch_one_with(client: &reqwest::Client, slot: &Slot, monitor: &Monitor
     // Only the currently captured CLI login may supply a fallback access token.
     // Read usage once; never renew or revoke that login, and never bypass a 429.
     match result {
+        Err(error) if active && monitor.connected(slot) && slot.is_antigravity() && !error.starts_with("rate_limited") => {
+            // Active Antigravity slots can always poll live 5h/weekly quotas via `agy usage --json`
+            // even if Google's Code Assist API rejects a consumer account without a GCP project.
+            match observed_usage(usage, monitor, slot, "", None, Origin::ActiveCliFallback, ask_resets).await {
+                Ok(mut live) => {
+                    if error != "http_403" {
+                        live.monitor_error = Some(error);
+                    }
+                    return Ok(live);
+                }
+                Err(error) if error.starts_with("rate_limited") => return Err(error),
+                Err(_) => {}
+            }
+            Err(error)
+        }
         Err(error) if active && monitor.connected(slot) && !slot.expired() && !error.starts_with("rate_limited") => {
             if let Some((token, account)) = slot.access() {
                 match observed_usage(usage, monitor, slot, &token, account.as_deref(), Origin::ActiveCliFallback, ask_resets).await {
@@ -752,5 +767,56 @@ mod tests {
         assert!(!ask_resets(Provider::Claude, Some(&at(100.0, ago(23 * 60), ago(23 * 60), false, true)), now));
         // A clock set back is no reason to stop.
         assert!(ask_resets(Provider::Claude, Some(&at(10.0, Some(now + chrono::Duration::hours(3)), None, true, false)), now));
+    }
+
+    #[tokio::test]
+    async fn active_antigravity_slot_falls_back_to_agy_when_cloudcode_returns_403() {
+        struct AntigravityFallback(std::sync::Mutex<Vec<String>>);
+        impl Usage for AntigravityFallback {
+            async fn fetch(&self, _: Provider, token: &str, _: Option<&str>, _: bool, _: &evidence::Observer<'_>) -> Result<Fetched, String> {
+                self.0.lock().unwrap().push(token.to_owned());
+                if !token.is_empty() {
+                    return Err("http_403".into());
+                }
+                Ok(Fetched {
+                    windows: observed(22.0).windows,
+                    credits: None,
+                    resets: Some(vec![]),
+                    resets_withheld: false,
+                    resets_refused: false,
+                    monitor_error: None,
+                    billing: None,
+                    extra_usage: None,
+                })
+            }
+        }
+        let dir = TempDir::new();
+        let monitor = Monitor::new(dir.0.join("monitoring"));
+        let expected = Slot {
+            id: "antigravity:fleet@example.invalid".into(),
+            provider: Provider::Gemini,
+            email: Some("fleet@example.invalid".into()),
+            plan: None,
+            org: None,
+            data: serde_json::json!({ "kind": "antigravity", "email": "fleet@example.invalid" }),
+        };
+        let verified = Slot {
+            id: "google-sub-7".into(),
+            provider: Provider::Gemini,
+            email: Some("fleet@example.invalid".into()),
+            plan: None,
+            org: None,
+            data: serde_json::json!({ "oauth_creds": {
+                "access_token": "gm-oauth-access",
+                "refresh_token": "gm-oauth-refresh",
+                "expiry_date": (Utc::now() + chrono::Duration::hours(1)).timestamp_millis(),
+            } }),
+        };
+        monitor.connect(&expected, &verified, &[]).await.unwrap();
+        let usage = AntigravityFallback(std::sync::Mutex::new(vec![]));
+        let live = fetch_one_with(&crate::net::builder().build().unwrap(), &expected, &monitor, true, false, &usage).await.unwrap();
+        assert_eq!(usage.0.lock().unwrap().as_slice(), ["gm-oauth-access", ""]);
+        assert_eq!(live.windows[0].used_percent, 22.0);
+        assert!(live.monitor_error.is_none(), "http_403 on consumer Antigravity without Code Assist project does not poison live agy usage");
     }
 }

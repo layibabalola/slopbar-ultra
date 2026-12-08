@@ -775,8 +775,14 @@ pub fn why(code: &str) -> &'static str {
 /// or port. Ends when dropped (and with this app: it is in the app's kill-on-close job).
 pub struct Tunnel {
     child: std::process::Child,
+    port: u16,
     #[cfg(windows)]
     _tree: crate::login::ProcessTree,
+}
+
+fn tunnel_ports() -> &'static std::sync::Mutex<std::collections::HashSet<u16>> {
+    static PORTS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<u16>>> = std::sync::OnceLock::new();
+    PORTS.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
 }
 
 /// How long the tunnel may take to connect and carry a request through.
@@ -796,9 +802,24 @@ impl Tunnel {
             return Err("tunnel_failed");
         }
         let port = page.port;
-        if !port_free(port) {
-            return Err("relay_port_unusable");
+        // Reserve this local loopback port across concurrent wave tunnels so two threads never race
+        // between `port_free(port)` and `ssh.exe` binding the same local port.
+        {
+            let mut ports = tunnel_ports().lock().unwrap_or_else(|e| e.into_inner());
+            if ports.contains(&port) || !port_free(port) {
+                return Err("relay_port_unusable");
+            }
+            ports.insert(port);
         }
+        struct PortGuard(u16, bool);
+        impl Drop for PortGuard {
+            fn drop(&mut self) {
+                if self.1 {
+                    tunnel_ports().lock().unwrap_or_else(|e| e.into_inner()).remove(&self.0);
+                }
+            }
+        }
+        let mut guard = PortGuard(port, true);
         let ipv6 = page.localhost && ipv6_loopback();
         let mut command = std::process::Command::new(ssh);
         command.args(["-N", "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", "ConnectTimeout=15",
@@ -814,7 +835,8 @@ impl Tunnel {
         let (child, tree) = crate::login::ProcessTree::spawn(&mut command, false).map_err(|_| "tunnel_failed")?;
         #[cfg(not(windows))]
         let child = command.spawn().map_err(|_| "tunnel_failed")?;
-        let mut tunnel = Tunnel { child, #[cfg(windows)] _tree: tree };
+        guard.1 = false;
+        let mut tunnel = Tunnel { child, port, #[cfg(windows)] _tree: tree };
         let started = Instant::now();
         loop {
             if !tunnel.alive() {
@@ -843,6 +865,7 @@ impl Drop for Tunnel {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        tunnel_ports().lock().unwrap_or_else(|e| e.into_inner()).remove(&self.port);
     }
 }
 
@@ -1091,7 +1114,9 @@ fn drive_timed(desk: &dyn Desk, host: &str, ids: &Ids, step: &crate::bulk::Step,
                             // This computer cannot use the port the CLI there picked, or browsers
                             // refuse it: a new sign-in there picks another (Claude Code), else only
                             // this sign-in is left out.
-                            Err("relay_port_unusable" | "relay_port_refused") if provider == Provider::Claude && tries + 1 < PORT_TRIES => {
+                            Err("relay_port_unusable" | "relay_port_refused")
+                                if matches!(provider, Provider::Claude | Provider::Gemini) && tries + 1 < PORT_TRIES =>
+                            {
                                 tries += 1;
                                 let _ = desk.call(host, &Request::RelayStop { step: id.clone() }, Duration::ZERO);
                                 again = true;

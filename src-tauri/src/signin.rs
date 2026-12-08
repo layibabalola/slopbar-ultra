@@ -690,6 +690,11 @@ pub fn open(url: &str, target: &Target) -> Result<(), String> {
         }
     }
     let (kind, exe) = find_browser().ok_or("signin_browser_missing")?;
+    // Serialize local + relayed browser launches across concurrent wave threads so cold profile
+    // initialization never races two Chrome processes on the same `--user-data-dir`, and stagger
+    // back-to-back tab spawns slightly so Chrome stays responsive.
+    static OPEN_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    let _open_guard = OPEN_LOCK.get_or_init(|| std::sync::Mutex::new(())).lock().unwrap_or_else(|e| e.into_inner());
     let spawn_page = |url: &str, breakaway: bool| {
         let mut c = std::process::Command::new(&exe);
         c.args(browser_args(kind, target, url))
@@ -709,11 +714,14 @@ pub fn open(url: &str, target: &Target) -> Result<(), String> {
         c.spawn().map(|_| ())
     };
     let spawn = |url: &str| spawn_page(url, true).or_else(|_| spawn_page(url, false)).map_err(|_| "signin_browser_missing".to_string());
+    let mut profile_already_open = false;
+    let mut waited_for_browser = false;
     if let Target::Profile(dir) = target {
         // A labelled profile's browser starts on the page naming the account; the sign-in page
         // then opens as the next tab, in front, once the browser is up to take it.
         let label = dir.join(LABEL_PAGE);
-        if label.is_file() && !browser_open(dir) {
+        profile_already_open = browser_open(dir);
+        if label.is_file() && !profile_already_open {
             if let Ok(page) = reqwest::Url::from_file_path(&label) {
                 spawn(page.as_str())?;
                 let until = std::time::Instant::now() + Duration::from_secs(15);
@@ -721,12 +729,22 @@ pub fn open(url: &str, target: &Target) -> Result<(), String> {
                     std::thread::sleep(Duration::from_millis(250));
                 }
                 std::thread::sleep(Duration::from_millis(750));
+                waited_for_browser = true;
             }
         }
     }
     spawn(url)?;
     if let Target::Profile(dir) = target {
         let _ = std::fs::write(dir.join(OPENED), millis(std::time::SystemTime::now()).to_string());
+        if !profile_already_open && !waited_for_browser {
+            let until = std::time::Instant::now() + Duration::from_secs(15);
+            while !browser_open(dir) && std::time::Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(250));
+            }
+        }
+        // Always stagger consecutive tab opens into a profile (including between tab 1 and tab 2)
+        // so Chrome processes each tab smoothly without freezing the desktop.
+        std::thread::sleep(Duration::from_millis(750));
     }
     Ok(())
 }

@@ -221,8 +221,13 @@ fn by_email(steps: Vec<Step>) -> Vec<Group> {
     groups
 }
 
+/// Maximum distinct computers started concurrently in one simultaneous Gemini wave so opening tabs
+/// and SSH tunnels stays smooth without freezing the desktop.
+pub const MAX_GEMINI_WAVE: usize = 3;
+
 /// How many consecutive steps starting at `start` in an email group are Gemini sign-ins on
-/// distinct computers that can authenticate simultaneously in one browser profile wave.
+/// distinct computers that can authenticate simultaneously in one browser profile wave (capped at
+/// [`MAX_GEMINI_WAVE`]).
 ///
 /// Each computer runs at most one sign-in in a wave (preserving `Add` before `Connect` on the
 /// same computer and respecting each computer's single relay slot). Returns `1` when fewer than
@@ -235,7 +240,7 @@ pub fn gemini_wave(steps: &[Step], start: usize) -> usize {
     let mut seen = std::collections::HashSet::new();
     let mut count = 0;
     for s in &steps[start..] {
-        if s.target.provider != Provider::Gemini {
+        if count >= MAX_GEMINI_WAVE || s.target.provider != Provider::Gemini {
             break;
         }
         let machine = s.machine.as_ref().map(|m| m.id.as_str()).unwrap_or("");
@@ -517,5 +522,11 @@ mod tests {
         ];
         assert_eq!(gemini_wave(&same_machine, 0), 1, "same machine must not overlap its own Add and Connect steps");
         assert_eq!(gemini_wave(&same_machine, 1), 2, "distinct machines still batch together");
+        // Large fleets are capped at MAX_GEMINI_WAVE (3) per wave to prevent desktop browser/SSH storms.
+        let five_machines: Vec<Step> = (1..=5)
+            .map(|i| step(Kind::Connect, Provider::Gemini, "gm", Some(machine(&format!("M{i}")))))
+            .collect();
+        assert_eq!(gemini_wave(&five_machines, 0), MAX_GEMINI_WAVE);
+        assert_eq!(gemini_wave(&five_machines, MAX_GEMINI_WAVE), 5 - MAX_GEMINI_WAVE);
     }
 }

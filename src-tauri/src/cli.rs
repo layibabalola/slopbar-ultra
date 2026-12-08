@@ -229,12 +229,27 @@ pub fn gemini_oauth_client() -> (String, Option<String>) {
     if let (Some(id), Some(secret)) = (&env_id, &env_secret) {
         return (id.clone(), Some(secret.clone()));
     }
+    // Cache extracted (client_id, client_secret) once found so token refreshes never re-scan
+    // multi-MB `@google/gemini-cli/bundle/*.js` files on disk.
+    static CACHED: std::sync::OnceLock<std::sync::Mutex<Option<(String, String)>>> = std::sync::OnceLock::new();
+    let cache = CACHED.get_or_init(|| std::sync::Mutex::new(None));
+    let no_env = env_id.is_none() && env_secret.is_none();
+    if no_env {
+        if let Some((id, secret)) = cache.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+            return (id, Some(secret));
+        }
+    }
     let places = Places::current();
     let extracted = extract_gemini_oauth_from_places(&places);
     let id = env_id
         .or_else(|| extracted.as_ref().map(|(id, _)| id.clone()))
         .unwrap_or_else(|| DEFAULT_GEMINI_CLIENT_ID.to_string());
     let secret = env_secret.or_else(|| extracted.and_then(|(_, s)| s));
+    if no_env {
+        if let Some(ref sec) = secret {
+            *cache.lock().unwrap_or_else(|e| e.into_inner()) = Some((id.clone(), sec.clone()));
+        }
+    }
     (id, secret)
 }
 
@@ -369,7 +384,7 @@ pub fn ensure_gemini_cli() -> bool {
     };
     let mut cmd = if npm.extension().is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat")) {
         let mut c = crate::sources::command(&cmd_exe().to_string_lossy());
-        c.args(["/c", &npm.to_string_lossy(), "install", "-g", "@google/gemini-cli"]);
+        c.args(["/d", "/c", &npm.to_string_lossy(), "install", "-g", "@google/gemini-cli"]);
         c
     } else {
         let mut c = crate::sources::command(&npm.to_string_lossy());
@@ -384,7 +399,25 @@ pub fn ensure_gemini_cli() -> bool {
         }
         cmd.env("PATH", path);
     }
-    let _ = crate::sources::output_within(&mut cmd, std::time::Duration::from_secs(180));
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    if let Ok((mut child, _tree)) = crate::login::ProcessTree::spawn(&mut cmd, false) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                }
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
+            }
+        }
+    }
     gemini_oauth_client().1.is_some()
 }
 

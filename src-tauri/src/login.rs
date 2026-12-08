@@ -248,6 +248,10 @@ pub fn handoff(dir: &Path, provider: Provider) -> std::io::Result<()> {
 /// A hidden logout is needed if the CLI wrote to its isolated OS credential store.
 /// Always use the same sanitized environment and config directory as the login.
 pub fn logout(provider: Provider, source: &Source, dir: &Path, native: &str) {
+    // Gemini loopback OAuth never writes to an OS credential store; removing `dir` cleans up everything.
+    if provider == Provider::Gemini {
+        return;
+    }
     let launch = if source.distro.is_none() { crate::cli::launch(provider) } else { Default::default() };
     // Where the CLI is gone, nothing runs (the folder is still removed).
     if source.distro.is_none() && launch.found.is_none() {

@@ -44,9 +44,16 @@ pub(crate) fn plan_from_tier(tier_id: Option<&str>, tier_name: Option<&str>) -> 
 pub(crate) fn parse_code_assist(raw: &Value) -> (Option<String>, Option<BillingHints>) {
     let project = raw["cloudaicompanionProject"]
         .as_str()
+        .or_else(|| raw["cloudaicompanionProject"]["id"].as_str())
         .filter(|s| !s.trim().is_empty())
         .map(String::from);
-    let tier_obj = raw.get("currentTier").or_else(|| raw.get("paidTier"));
+    // Prefer paidTier over currentTier (matching @google/gemini-cli's _doSetupUser),
+    // falling back to currentTier if paidTier is null or an empty object without id/name.
+    let has_tier_fields = |t: &Value| {
+        t["id"].as_str().is_some_and(|s| !s.trim().is_empty())
+            || t["name"].as_str().is_some_and(|s| !s.trim().is_empty())
+    };
+    let tier_obj = raw.get("paidTier").filter(|t| has_tier_fields(t)).or_else(|| raw.get("currentTier"));
     let tier_id = tier_obj
         .and_then(|t| t["id"].as_str())
         .or_else(|| raw["currentTier"].as_str())
@@ -198,9 +205,7 @@ pub async fn fetch(
     _slot: &crate::accounts::Slot,
     observe: &super::evidence::Observer<'_>,
 ) -> Result<GeminiUsage, String> {
-    let mut project = std::env::var("GOOGLE_CLOUD_PROJECT")
-        .ok()
-        .filter(|s| !s.trim().is_empty());
+    let mut project: Option<String> = None;
     let mut billing = None;
 
     let load_resp = client
@@ -208,7 +213,8 @@ pub async fn fetch(
         .bearer_auth(token)
         .json(&json!({
             "metadata": {
-                "ideType": "GEMINI_CLI",
+                "ideType": "IDE_UNSPECIFIED",
+                "platform": "PLATFORM_UNSPECIFIED",
                 "pluginType": "GEMINI"
             }
         }))
@@ -230,9 +236,7 @@ pub async fn fetch(
                     Ok(raw) => {
                         observe(super::evidence::capture(super::evidence::Endpoint::GeminiLoadCodeAssist, status, &raw));
                         let (p, b) = parse_code_assist(&raw);
-                        if project.is_none() {
-                            project = p;
-                        }
+                        project = p;
                         billing = b;
                     }
                     Err(_) => observe(super::evidence::Evidence::outcome(super::evidence::Endpoint::GeminiLoadCodeAssist, Some(status))),
@@ -244,6 +248,12 @@ pub async fn fetch(
         Err(_) => observe(super::evidence::Evidence::outcome(super::evidence::Endpoint::GeminiLoadCodeAssist, None)),
     }
 
+    // Only fall back to GOOGLE_CLOUD_PROJECT if loadCodeAssist did not return a per-account project.
+    if project.is_none() {
+        project = std::env::var("GOOGLE_CLOUD_PROJECT")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+    }
     let body = match &project {
         Some(p) => json!({ "project": p }),
         None => json!({}),
@@ -428,6 +438,18 @@ mod tests {
         assert_eq!(windows[1].window_seconds, Some(ONE_WEEK));
         assert_eq!(windows[2].kind, "session_other");
         assert!((windows[2].used_percent - 50.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn code_assist_prefers_paid_tier_and_accepts_object_project() {
+        let raw = json!({
+            "cloudaicompanionProject": { "id": "synth-obj-project" },
+            "currentTier": { "id": "standard-tier", "name": "Standard" },
+            "paidTier": { "id": "g1-ultra-tier", "name": "Google AI Ultra" }
+        });
+        let (project, billing) = parse_code_assist(&raw);
+        assert_eq!(project.as_deref(), Some("synth-obj-project"));
+        assert_eq!(billing.unwrap().plan_type.as_deref(), Some("ultra"));
     }
 
     #[test]

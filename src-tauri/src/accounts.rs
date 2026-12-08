@@ -1077,7 +1077,20 @@ pub fn start_login_observed(provider: Provider, sources: &[Source], diagnostics:
     // works both locally (in the email's browser profile) and headlessly across fleet computers
     // over SSH (`Target::Relay`) even when only Antigravity is installed without `gemini` on PATH.
     if provider == Provider::Gemini {
-        if let Some(native_src) = sources.iter().find(|s| s.distro.is_none()).cloned() {
+        let native_src = sources.iter().find(|s| s.distro.is_none()).cloned().or_else(|| {
+            let home = dirs::home_dir()?;
+            let native_home = home.to_string_lossy().into_owned();
+            Some(Source {
+                label: "Windows".into(),
+                home: home.clone(),
+                claude_dir: Some(home.join(".claude")),
+                codex_dir: Some(home.join(".codex")),
+                gemini_dir: Some(home.join(".gemini")),
+                distro: None,
+                native_home,
+            })
+        });
+        if let Some(native_src) = native_src {
             if let Some(d) = &diagnostics { d.login(LoginStage::CliDiscovery, true, false, None, 0); }
             let name = login_dir_name();
             let dir = native_src.home.join(&name);
