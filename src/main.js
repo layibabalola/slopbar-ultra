@@ -266,8 +266,13 @@ function renderCompactList(snap) {
     const w = r.shared ? peak({ windows: currentWindows(r) }) : a.stale || a.error ? null : peak(a);
     // A saved CLI sign-in that ended is a problem too: Use would stop the CLI.
     const cli = cliSignInText(a);
-    // While another computer covers it, a monitoring sign-in to make here is no "!" (Health: a warning).
-    const problem = (coveredMonitoring(a) ? "" : accountErrorText(PROVIDER_NAME[a.provider], a)) || (cli?.ended ? cli.label : "");
+    // While another computer covers it, a monitoring sign-in to make here is no "!" (Health: a warning),
+    // except for Gemini where every machine monitors independently; an active account without monitoring
+    // has no error yet, so check `!a.monitor_connected` directly too.
+    const needsMonitor = !a.monitor_connected && (!a.covered_by || a.provider === "gemini") && !String(a.id ?? "").startsWith("token:");
+    const problem = (coveredMonitoring(a) && a.provider !== "gemini" ? "" : accountErrorText(PROVIDER_NAME[a.provider], a))
+      || (needsMonitor ? t("tipMonitorOff") : "")
+      || (cli?.ended ? cli.label : "");
     const used = w ? `${Math.round(w.used_percent)}%` : "—";
     const usedText = w ? [`${windowLabel(w)}: ${used} ${t("used")}`, r.from].filter(Boolean).join(", ") : t("usageUnknown");
     const tip = accountTip(a, { sub: subs[key], trail: r.shared ? null : trails[key], creditAdvice: creditAdvice[key] });
