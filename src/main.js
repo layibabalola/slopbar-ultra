@@ -253,6 +253,11 @@ function renderDetails(snap) {
     </section>`).join(""));
 }
 
+/** The compact row's monitoring mark: an eye, struck through. It is drawn rather than a font glyph
+ * because U+ED1A, the eye-slash, is in Segoe Fluent Icons only: Windows 10 has just Segoe MDL2
+ * Assets, which lacks it, so there the mark had no glyph to show. */
+const MONITOR_OFF_ICON = `<svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"><path d="M1.5 8c1.6-2.9 3.8-4.5 6.5-4.5s4.9 1.6 6.5 4.5c-1.6 2.9-3.8 4.5-6.5 4.5S3.1 10.9 1.5 8z"/><circle cx="8" cy="8" r="2"/><path d="M2.5 2.5l11 11"/></svg>`;
+
 /** One line per account: provider mark, name, the binding window's %, the sparkline, and Use;
  * under the name, the machines it is in use on. Only an account without monitoring carries a
  * mark for it (the exception, so most rows stay bare); clicking it starts the same sign-in as the
@@ -269,9 +274,12 @@ function renderCompactList(snap) {
     // A saved CLI sign-in that ended is a problem too: Use would stop the CLI.
     const cli = cliSignInText(a);
     // While another computer covers it, a monitoring sign-in to make here is no "!" (Health: a warning),
-    // except for Gemini, where every machine monitors independently. An account without monitoring
-    // gets no "!" for that: the eye-slash mark below is its one mark, for every provider, and connects it.
-    const problem = (coveredMonitoring(a) && a.provider !== "gemini" ? "" : accountErrorText(PROVIDER_NAME[a.provider], a))
+    // except for Gemini, where every machine monitors independently. No monitoring is the eye-slash's
+    // to say, for every provider, also when it is the error ("monitor_setup": connect monitoring to
+    // read it while idle). A token-only login has no account to connect: no eye-slash.
+    const monitorMark = !a.monitor_connected && !String(a.id ?? "").startsWith("token:");
+    const askedToConnect = monitorMark && (a.error ?? a.monitor_error) === "monitor_setup";
+    const problem = ((coveredMonitoring(a) && a.provider !== "gemini") || askedToConnect ? "" : accountErrorText(PROVIDER_NAME[a.provider], a))
       || (cli?.ended ? cli.label : "");
     const used = w ? `${Math.round(w.used_percent)}%` : "—";
     const usedText = w ? [`${windowLabel(w)}: ${used} ${t("used")}`, r.from].filter(Boolean).join(", ") : t("usageUnknown");
@@ -285,7 +293,7 @@ function renderCompactList(snap) {
         <span class="who"><span class="name">${esc(accountName(a))}</span>${where
           ? `<small class="where"><span class="glyph" aria-hidden="true">\uE977</span>${esc(where)}</small>` : ""}</span>
         ${problem ? `<span class="problem" role="img" aria-label="${esc(problem)}">!</span>` : ""}
-        ${a.monitor_connected ? "" : `<button class="monitor mark" data-provider="${a.provider}" data-id="${esc(a.id)}" title="${esc(t("monitorMark"))}" aria-label="${esc(`${t("monitorConnect")}: ${accountName(a)}`)}"><span class="overlap-icon" aria-hidden="true">\uED1A</span></button>`}
+        ${monitorMark ? `<button class="monitor mark" data-provider="${a.provider}" data-id="${esc(a.id)}" title="${esc(t("monitorMark"))}" aria-label="${esc(`${t("monitorConnect")}: ${accountName(a)}`)}">${MONITOR_OFF_ICON}</button>` : ""}
         ${overlapBadge(a)}
         ${sparkline(trails[key], { tooltip: false, silent: r.shared })}
         <b class="pct ${r.shared ? "shared" : ""}" style="color:${w ? color(w.used_percent) : "var(--text-2)"}" aria-label="${esc(usedText)}">${r.shared && w ? `<span class="glyph" aria-hidden="true">\uE977</span>` : ""}${used}</b>
