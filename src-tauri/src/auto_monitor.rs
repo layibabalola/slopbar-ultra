@@ -5,6 +5,7 @@
 //!
 //! An account new to this machine (signed in here for the first time, by SlopBar or by the CLI
 //! in a terminal) starts it at once instead, in use or not: the browser was just signed in to it.
+//! Gemini accounts are never new here (see `Seen::may_be_new`); they keep the in-use trigger.
 use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Duration, Utc};
@@ -38,6 +39,14 @@ impl Seen {
     /// A slot known only by a token hash: no email or account id to check the sign-in against.
     fn token_only(&self) -> bool {
         self.id.starts_with("token:")
+    }
+    /// Whether the account can become `fresh`. Not a Gemini account: every machine monitors Gemini on
+    /// its own, and a fleet-wide sign-in gives each computer its own step, which a sign-in started here
+    /// at once would race; one Google account also shows up here under two ids (`antigravity:<email>`,
+    /// then its OAuth slot), so it would count as new twice; and a machine that ran a build without
+    /// Gemini knows none of its accounts, so all of them would start at once after the update.
+    fn may_be_new(&self) -> bool {
+        !self.token_only() && self.provider != Provider::Gemini
     }
 }
 
@@ -139,7 +148,7 @@ impl Tracker {
                 for a in accounts {
                     if known.insert(a.key()) {
                         self.changed = true;
-                        if !a.connected && !a.token_only() {
+                        if !a.connected && a.may_be_new() {
                             self.saved.fresh.insert(a.key());
                         }
                     }
@@ -152,7 +161,7 @@ impl Tracker {
             None => {}
         }
         let before = self.saved.fresh.len();
-        self.saved.fresh.retain(|key| accounts.iter().any(|a| a.key() == *key && !a.connected));
+        self.saved.fresh.retain(|key| accounts.iter().any(|a| a.key() == *key && !a.connected && a.may_be_new()));
         self.changed |= self.saved.fresh.len() != before;
     }
 
@@ -397,6 +406,34 @@ mod tests {
         assert_eq!(t.decide(&added, &full, at(1)), Decision::Deferred);
         assert!(t.manual("Claude:new", false));
         assert_eq!(t.decide(&added, &new_only(), at(2)), Decision::Nothing, "disconnected by hand");
+    }
+
+    #[test]
+    fn gemini_accounts_never_count_as_new_and_keep_the_in_use_trigger() {
+        let mut t = Tracker::default();
+        let both = Guards { enabled: true, ..new_only() };
+        t.decide(&[seen(Provider::Claude, "old", false, true)], &both, at(0));
+        // A machine whose last build had no Gemini knows none of its accounts: the first build with
+        // Gemini lists them all at once, here a Google account under both of its ids.
+        let added = [
+            seen(Provider::Claude, "old", false, true),
+            seen(Provider::Gemini, "antigravity:someone@example.invalid", true, false),
+            seen(Provider::Gemini, "google-sub", false, false),
+        ];
+        assert_eq!(t.decide(&added, &both, at(1)), Decision::Nothing, "no Gemini account starts at once");
+        assert!(t.saved.fresh.is_empty());
+        assert!(t.saved.known.as_ref().unwrap().contains("Gemini:google-sub"), "known all the same, so never new later either");
+        assert_eq!(t.decide(&added, &both, at(4)), Decision::Start { provider: Provider::Gemini, id: "antigravity:someone@example.invalid".into() },
+            "the one in use still starts after 3 minutes");
+    }
+
+    #[test]
+    fn a_gemini_account_left_fresh_by_an_older_build_is_dropped() {
+        let mut saved = Saved { version: VERSION, known: Some(HashSet::new()), ..Default::default() };
+        saved.fresh.insert("Gemini:x".into());
+        let mut t = Tracker::new(saved);
+        assert_eq!(t.decide(&[seen(Provider::Gemini, "x", false, false)], &new_only(), at(0)), Decision::Nothing);
+        assert!(t.saved.fresh.is_empty() && t.take_changed());
     }
 
     #[test]
