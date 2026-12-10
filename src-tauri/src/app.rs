@@ -5516,12 +5516,22 @@ fn auto_connect_tick(app: &AppHandle) {
     if queued || state.account_operations.busy(monitoring::SIGN_IN) {
         return;
     }
-    let enabled = state.settings.lock().unwrap().auto_connect_monitoring;
+    let (enabled, new_accounts) = {
+        let settings = state.settings.lock().unwrap();
+        (settings.auto_connect_monitoring, settings.auto_connect_new_accounts)
+    };
     let seen: Vec<_> = state.snapshot.lock().unwrap().accounts.iter().map(auto_monitor::Seen::of).collect();
-    let fullscreen = enabled && dock::fullscreen();
+    let fullscreen = (enabled || new_accounts) && dock::fullscreen();
     let busy = |key: &str| state.account_operations.busy(key);
-    let guards = auto_monitor::Guards { enabled, fullscreen, busy: &busy };
-    let decision = state.auto_monitor.lock().unwrap().decide(&seen, &guards, chrono::Utc::now());
+    let guards = auto_monitor::Guards { enabled, new_accounts, fullscreen, busy: &busy };
+    let (decision, saved) = {
+        let mut tracker = state.auto_monitor.lock().unwrap();
+        let decision = tracker.decide(&seen, &guards, chrono::Utc::now());
+        (decision, tracker.take_changed().then(|| tracker.saved.clone()))
+    };
+    if let Some(saved) = saved {
+        let _ = auto_monitor::save(&saved);
+    }
     let auto_monitor::Decision::Start { provider, id } = decision else { return };
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
