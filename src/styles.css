@@ -296,6 +296,7 @@ body.panel #accounts { flex: 1 1 auto; min-height: 0; overflow-y: auto; scrollba
 .acct.line .monitor.mark { grid-area: monitor; display: inline-flex; align-items: center; margin: 0 0 0 6px; padding: 1px 3px; border: 0; border-radius: 3px; background: none; color: var(--text-3); cursor: pointer; }
 .acct.line .monitor.mark:hover, .acct.line .monitor.mark:focus-visible { color: var(--text); background: var(--control-hover); }
 .acct.line .monitor.mark:disabled { opacity: 0.5; }
+.acct.line .monitor.mark svg { flex: none; }
 
 /* The one-time offer of the compact layout. */
 #compact-offer { margin: 0 0 10px; padding: 10px 12px; border-radius: 4px; background: var(--card); border: 1px solid var(--card-stroke); }
