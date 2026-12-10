@@ -274,7 +274,11 @@ function renderCompactList(snap) {
     // A saved CLI sign-in that ended is a problem too: Use would stop the CLI.
     const cli = cliSignInText(a);
     // While another computer covers it, a monitoring sign-in to make here is no "!" (Health: a warning).
-    const problem = (coveredMonitoring(a) ? "" : accountErrorText(PROVIDER_NAME[a.provider], a)) || (cli?.ended ? cli.label : "");
+    // No monitoring is the eye-slash's to say, also when it is the error ("monitor_setup": connect
+    // monitoring to read it while idle). A token-only login has no account to connect: no eye-slash.
+    const monitorMark = !a.monitor_connected && !String(a.id ?? "").startsWith("token:");
+    const askedToConnect = monitorMark && (a.error ?? a.monitor_error) === "monitor_setup";
+    const problem = (coveredMonitoring(a) || askedToConnect ? "" : accountErrorText(PROVIDER_NAME[a.provider], a)) || (cli?.ended ? cli.label : "");
     const used = w ? `${Math.round(w.used_percent)}%` : "—";
     const usedText = w ? [`${windowLabel(w)}: ${used} ${t("used")}`, r.from].filter(Boolean).join(", ") : t("usageUnknown");
     const tip = accountTip(a, { sub: subs[key], trail: r.shared ? null : trails[key], creditAdvice: creditAdvice[key] });
@@ -287,7 +291,7 @@ function renderCompactList(snap) {
         <span class="who"><span class="name">${esc(accountName(a))}</span>${where
           ? `<small class="where"><span class="glyph" aria-hidden="true">\uE977</span>${esc(where)}</small>` : ""}</span>
         ${problem ? `<span class="problem" role="img" aria-label="${esc(problem)}">!</span>` : ""}
-        ${a.monitor_connected ? "" : `<button class="monitor mark" data-provider="${a.provider}" data-id="${esc(a.id)}" title="${esc(t("monitorMark"))}" aria-label="${esc(`${t("monitorConnect")}: ${accountName(a)}`)}">${MONITOR_OFF_ICON}</button>`}
+        ${monitorMark ? `<button class="monitor mark" data-provider="${a.provider}" data-id="${esc(a.id)}" title="${esc(t("monitorMark"))}" aria-label="${esc(`${t("monitorConnect")}: ${accountName(a)}`)}">${MONITOR_OFF_ICON}</button>` : ""}
         ${overlapBadge(a)}
         ${sparkline(trails[key], { tooltip: false, silent: r.shared })}
         <b class="pct ${r.shared ? "shared" : ""}" style="color:${w ? color(w.used_percent) : "var(--text-2)"}" aria-label="${esc(usedText)}">${r.shared && w ? `<span class="glyph" aria-hidden="true">\uE977</span>` : ""}${used}</b>
