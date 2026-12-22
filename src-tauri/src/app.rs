@@ -9,6 +9,7 @@ use tauri::{AppHandle, Emitter, Manager, WindowEvent, Wry};
 use tauri_plugin_autostart::ManagerExt;
 
 use accounts::Provider;
+use desktop_apps::follow;
 use model::Snapshot;
 use settings::Settings;
 
@@ -322,6 +323,7 @@ pub(crate) async fn health_report(app: &AppHandle) -> health::Report {
         notifications: health::Notifications { registered: seen.notifications_registered, app_enabled, system_enabled,
             any_wanted: n.usage || n.resets || n.switches || n.renewals || n.unexpected_use || n.multi_machine },
         auto_connect: settings.auto_connect_monitoring,
+        separate_accounts: settings.separate_accounts,
         vault_plaintext: accounts::plaintext_slots(),
         processes: tauri::async_runtime::spawn_blocking(crate::instance::processes).await.ok().flatten(),
         disk: tauri::async_runtime::spawn_blocking(disk_use).await.ok().flatten(),
@@ -608,7 +610,7 @@ async fn agent_switch(app: &AppHandle, provider: Provider, id: String) -> Result
         .find(|a| a.provider == provider && a.id == id && !a.active)
         .and_then(|a| a.cli_ends_at).filter(|t| *t <= chrono::Utc::now());
     let started = Instant::now();
-    let event = switch_to(app, provider, id.clone(), false).await?;
+    let event = switch_to(app, provider, id.clone(), SwitchOrigin::Use).await?;
     let desktop = switch_desktop(app, provider, &id).await;
     // A refresh tells whether the switch held; one that gave up waiting cannot tell (null).
     let refreshed = refresh_within(app).await;
@@ -642,7 +644,7 @@ static DESKTOP_GUIDE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU6
 async fn switch_desktop(app: &AppHandle, provider: Provider, id: &str) -> desktop_apps::DesktopSwitch {
     use desktop_apps::{DesktopSwitch, Signed};
     let settings = app.state::<AppState>().settings.lock().unwrap().clone();
-    if !settings.switch_desktop {
+    if !settings.switch_desktop || settings.separate_accounts {
         return DesktopSwitch::Off;
     }
     // Whatever this switch does, an older guided one stops watching.
@@ -1130,14 +1132,65 @@ fn account_label(app: &AppHandle, provider: Provider, id: &str) -> Option<String
         .and_then(|a| a.alias.clone().or(a.email.clone()))
 }
 
-async fn switch_to(app: &AppHandle, provider: Provider, id: String, auto: bool) -> Result<Switched, String> {
+enum SwitchOrigin {
+    Use,
+    Balance,
+    Desktop(follow::Change),
+}
+
+/// Read only the enabled app's published identity. Consume each transition once,
+/// including ones that can't be followed. Don't initiate a sign-in or open an app.
+#[cfg(windows)]
+async fn follow_desktop(app: AppHandle, provider: Provider) {
+    let mut watch = follow::Watch::default();
+    let state = app.state::<AppState>();
+    loop {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        if !follow::enabled(&state.settings.lock().unwrap(), provider) {
+            watch = follow::Watch::default();
+            continue;
+        }
+        let stamp = state.last_switch.lock().unwrap().get(&provider).copied();
+        let current = tauri::async_runtime::spawn_blocking(move || follow::read(provider)).await.unwrap_or(None);
+        let Some(identity) = watch.observe(current, stamp) else { continue };
+        let selection = follow::selection(&state.snapshot.lock().unwrap().accounts, provider, &identity)
+            .map(|(from, to)| (from.to_owned(), to.to_owned()));
+        if let Some((previous, id)) = selection {
+            let change = follow::Change { identity, previous, stamp };
+            if let Ok(event) = switch_to(&app, provider, id, SwitchOrigin::Desktop(change)).await {
+                // switch_to has read the Windows login back. WSL can still be on a
+                // different account, so don't claim to have switched every source.
+                let _ = app.emit("account-switched", event);
+            }
+        }
+        // Also display drift promptly when there's no matching saved login.
+        refresh_soon(&app);
+    }
+}
+
+async fn switch_to(app: &AppHandle, provider: Provider, id: String, origin: SwitchOrigin) -> Result<Switched, String> {
     let state = app.state::<AppState>();
     let gate = state.switch_gate.lock().await;
+    let auto = matches!(origin, SwitchOrigin::Balance);
     // A decision made before the user clicked Use may still be queued here.
     if auto && state.last_switch.lock().unwrap().get(&provider).is_some_and(|t| t.elapsed() < balancer::COOLDOWN) {
         return Err("switch_superseded".into());
     }
-    let found = app.state::<AppState>().sources.lock().unwrap().clone();
+    let mut found = state.sources.lock().unwrap().clone();
+    let change = if let SwitchOrigin::Desktop(change) = origin {
+        let settings = state.settings.lock().unwrap().clone();
+        if !follow::enabled(&settings, provider) || state.sign_in_open()
+            || settings.project_pins.iter().any(|p| p.provider == provider && (p.id == change.previous || p.id == id))
+            || state.last_switch.lock().unwrap().get(&provider).copied() != change.stamp
+            || state.leases.lock().unwrap().accounts().iter().any(|(p, key)|
+                *p == provider && (key == &change.previous || key == &id))
+            || follow::selection(&state.snapshot.lock().unwrap().accounts, provider, &change.identity)
+                != Some((change.previous.as_str(), id.as_str())) {
+            return Err("switch_superseded".into());
+        }
+        found.retain(|s| s.distro.is_none());
+        Some(change)
+    } else { None };
     let (from, left) = {
         let snapshot = app.state::<AppState>().snapshot.lock().unwrap().clone();
         let left: Vec<(Provider, String)> = snapshot.accounts.iter().filter(|a| a.provider == provider && a.active).map(|a| (provider, a.id.clone())).collect();
@@ -1145,11 +1198,13 @@ async fn switch_to(app: &AppHandle, provider: Provider, id: String, auto: bool) 
     };
     let target = id.clone();
     let started = Instant::now();
-    let result = tauri::async_runtime::spawn_blocking(move || accounts::switch(&found, provider, &target, !auto))
+    let action = if change.is_some() { diagnostics::Action::SwitchDesktopFollow }
+        else if auto { diagnostics::Action::SwitchAuto } else { diagnostics::Action::SwitchManual };
+    let result = tauri::async_runtime::spawn_blocking(move || accounts::switch(&found, provider, &target, !auto, change.as_ref()))
         .await
         .map_err(|e| e.to_string()).and_then(|r| r);
     app.state::<AppState>().diagnostics.record(Some(provider), Some(&id), diagnostics::Event::Action {
-        action: if auto { diagnostics::Action::SwitchAuto } else { diagnostics::Action::SwitchManual },
+        action,
         code: diagnostics::Code::from_error(result.as_ref().err().map(String::as_str)), elapsed_ms: diagnostics::millis(started) });
     let check = result?;
     let stamp = Instant::now();
@@ -3820,7 +3875,7 @@ async fn finish_wind_down(app: &AppHandle) {
     let last = state.last_switch.lock().unwrap().clone();
     let Some((_, target)) = balancer::decide_avoiding(&accounts, &settings, &last, &leased)
         .into_iter().find(|(p, _)| *p == Provider::Claude) else { return };
-    if switch_to(app, Provider::Claude, target, true).await.is_ok() {
+    if switch_to(app, Provider::Claude, target, SwitchOrigin::Balance).await.is_ok() {
         do_refresh(app).await;
     }
 }
@@ -4198,6 +4253,9 @@ async fn save_settings(app: AppHandle, settings: Settings) -> Result<(), String>
 /// which the caller runs with the lock let go: a refresh that has to wait for the refresh lock
 /// never keeps the next settings change waiting.
 fn store_settings(app: &AppHandle, held: tokio::sync::MutexGuard<'_, ()>, settings: Settings) -> Result<bool, String> {
+    if settings.separate_accounts && settings.follow_desktop {
+        return Err("separate_accounts and follow_desktop are mutually exclusive".into());
+    }
     // A changed shortcut is checked here too: the window saves whole settings.
     let (stored, stored_compact) = {
         let state = app.state::<AppState>();
@@ -4521,7 +4579,7 @@ async fn refresh_locked(app: &AppHandle) -> Snapshot {
         carry_over(&mut accounts, &previous);
         apply_shared(&state, &settings, &mut accounts);
         *state.snapshot.lock().unwrap() = Snapshot { accounts, updated_at: Some(chrono::Utc::now()) };
-        if switch_to(app, provider, id.clone(), true).await.is_ok() {
+        if switch_to(app, provider, id.clone(), SwitchOrigin::Balance).await.is_ok() {
             for a in list.iter_mut().filter(|a| a.provider == provider) {
                 let now_active = a.id == id;
                 if now_active != a.active {
@@ -6620,6 +6678,10 @@ pub fn run() {
             std::thread::spawn(move || dock::keep_docked(h));
             tauri::async_runtime::spawn(refresh_loop(handle.clone()));
             if !settings::isolated() {
+                #[cfg(windows)]
+                for provider in [Provider::Claude, Provider::Gemini] {
+                    tauri::async_runtime::spawn(follow_desktop(handle.clone(), provider));
+                }
                 tauri::async_runtime::spawn(updates::run_loop(handle.clone()));
             }
             // Agents use Settings' operations through `slopbar-mcp`, which knocks here.

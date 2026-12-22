@@ -11,7 +11,7 @@ export function driftLines(accounts) {
   for (const a of accounts) {
     if (!a.seats) continue;
     const { chip, line } = seatsText(a);
-    lines.set(a.provider, `${a.seats.app} · ${chip}\n${line}`);
+    lines.set(a.provider, `${chip ? a.seats.app + " · " + chip : a.seats.app}\n${line}`);
   }
   return [...lines.values()].join("\n");
 }
@@ -22,7 +22,7 @@ export function switchFeedback(reply, provider, id) {
   if (reply.cli_signin_ended_at) return t("cliSignInEnded");
   if (reply.switched_to_requested !== true || !account?.active) return t("switch_unverified");
   const name = account.alias || account.email || t("unknownAccount");
-  if (account.seats) return seatsText(account).line;
+  if (account.seats) return seatsText(account).chip ? seatsText(account).line : "";
   if (provider === "codex" && (reply.desktop?.status === "shared" || account.desktop)) {
     return t("codexRestartTitle", { name });
   }

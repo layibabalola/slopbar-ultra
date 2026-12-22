@@ -81,6 +81,7 @@ pub enum Action {
     Disconnect,
     Remove,
     SwitchManual,
+    SwitchDesktopFollow,
     SwitchAuto,
     SwitchRepair,
     SwitchVerification,

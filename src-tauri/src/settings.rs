@@ -215,6 +215,10 @@ pub struct Settings {
     /// Claude Desktop (it has no supported way to be signed in from outside), and a reminder to
     /// restart the Codex app, which shares the CLI's sign-in (see `desktop_apps`). Off until proven.
     pub switch_desktop: bool,
+    /// Follow a newly observed desktop account using an existing Windows CLI login.
+    pub follow_desktop: bool,
+    /// Deliberately independent CLI and desktop accounts. Keep identities visible.
+    pub separate_accounts: bool,
     /// A sharing setup (here, or one this computer finishes for another) opens Dropbox's page in
     /// the default browser by itself. Off: it waits for the notification or the setup's button.
     pub sharing_open_browser: bool,
@@ -352,6 +356,8 @@ impl Default for Settings {
             account_roster: false,
             share_readings: true,
             switch_desktop: false,
+            follow_desktop: false,
+            separate_accounts: false,
             sharing_open_browser: true,
         }
     }
@@ -416,7 +422,7 @@ pub const LANGUAGES: [&str; 11] = ["auto", "en", "pt", "es", "fr", "de", "it", "
 /// Settings an agent may change; `last_version` is the app's own bookkeeping.
 /// `project_pins` has its own operations (see `pins`). update_settings' schema offers exactly
 /// these (`mcp::settings_patch_schema`), and run_on_machine some of them (`pairing::REMOTE_SETTINGS`).
-pub(crate) const PATCHABLE: [&str; 35] = ["rotate_at", "rotate_grace_minutes", "refresh_minutes", "providers", "language", "launch_at_login", "auto_update", "aliases", "balancer", "notifications", "subscriptions", "presence_folder", "presence_remote", "web_use", "unexpected_min_rise", "crash_records", "auto_connect_monitoring", "auto_connect_new_accounts", "calendar", "switcher_hotkey", "compact_hotkey", "spend", "burn", "phone", "compact_flyout", "compact_suggested", "account_order", "onboarding_dismissed", "native_widget", "wsl_accounts", "signin_window", "account_roster", "share_readings", "switch_desktop", "sharing_open_browser"];
+pub(crate) const PATCHABLE: [&str; 37] = ["rotate_at", "rotate_grace_minutes", "refresh_minutes", "providers", "language", "launch_at_login", "auto_update", "aliases", "balancer", "notifications", "subscriptions", "presence_folder", "presence_remote", "web_use", "unexpected_min_rise", "crash_records", "auto_connect_monitoring", "auto_connect_new_accounts", "calendar", "switcher_hotkey", "compact_hotkey", "spend", "burn", "phone", "compact_flyout", "compact_suggested", "account_order", "onboarding_dismissed", "native_widget", "wsl_accounts", "signin_window", "account_roster", "share_readings", "switch_desktop", "follow_desktop", "separate_accounts", "sharing_open_browser"];
 
 /// Modifier names a shortcut may use, as the Settings window writes them.
 const HOTKEY_MODIFIERS: [&str; 4] = ["Ctrl", "Alt", "Shift", "Win"];
@@ -526,6 +532,9 @@ pub fn patched(current: &Settings, patch: &serde_json::Value, updates_enabled: b
     }
     merge(&mut merged, patch, "", false)?;
     let mut next: Settings = serde_json::from_value(merged).map_err(|e| format!("invalid setting: {e}"))?;
+    if next.separate_accounts && next.follow_desktop {
+        return Err("separate_accounts and follow_desktop are mutually exclusive".into());
+    }
     // Only values this patch changes are checked, so a stored value the window can no longer
     // produce (an old auto_update, a long alias) never blocks unrelated changes.
     if next.refresh_minutes != current.refresh_minutes && !REFRESH_CHOICES.contains(&next.refresh_minutes) {
@@ -635,6 +644,19 @@ pub fn patched(current: &Settings, patch: &serde_json::Value, updates_enabled: b
 mod patch_tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn desktop_preferences_are_opt_in_and_mutually_exclusive() {
+        let older: Settings = serde_json::from_value(json!({"switch_desktop":true})).unwrap();
+        for s in [Settings::default(), older] {
+            assert!(!s.follow_desktop && !s.separate_accounts);
+            let follow = patched(&s, &json!({"follow_desktop":true}), false).unwrap();
+            assert!(follow.follow_desktop);
+            assert!(patched(&follow, &json!({"separate_accounts":true}), false).is_err());
+            let separate = patched(&follow, &json!({"follow_desktop":false,"separate_accounts":true}), false).unwrap();
+            assert!(separate.separate_accounts && !separate.follow_desktop);
+        }
+    }
 
     #[test]
     fn dropbox_sign_ins_open_the_browser_and_notify_unless_turned_off() {

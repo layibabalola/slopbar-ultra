@@ -298,6 +298,33 @@ async function setup(page, label) {
       assert.equal(await banner.count(), 1);
       assert.match(await banner.innerText(), /CLI: new@example.invalid · Desktop: old@example.invalid/);
       assert.equal(await target.count(), 0);
+      if (page === settings) {
+        const follow = settings.locator('#follow-desktop');
+        const separate = settings.locator('#separate-accounts');
+        await settings.locator('[data-page="data"]').click();
+        assert.equal(await follow.isChecked(), false);
+        assert.equal(await separate.isChecked(), false);
+        await follow.check();
+        await separate.check();
+        assert.equal(await follow.isChecked(), false);
+        assert.equal(await settings.locator('#switch-desktop').isDisabled(), true);
+        assert.equal(await banner.count(), 0);
+        assert.match(await settings.locator('.notice.separate').innerText(), /CLI: new@example.invalid · Desktop: old@example.invalid/);
+        await follow.check();
+        assert.equal(await separate.isChecked(), false);
+        assert.equal(await settings.locator('#switch-desktop').isDisabled(), false);
+        await follow.uncheck();
+        await settings.locator('[data-page="accounts"]').click();
+        await banner.waitFor();
+      } else {
+        await panel.evaluate(async () => {
+          const settings = await window.__TAURI__.core.invoke('get_settings');
+          window.testEmit('settings-changed', { ...settings, separate_accounts: true });
+        });
+        assert.doesNotMatch(await banner.innerText(), /Desktop app differs/);
+        assert.match(await banner.innerText(), /CLI: new@example.invalid · Desktop: old@example.invalid/);
+        assert.equal(await panel.locator('.overlap.seats').count(), 0);
+      }
       await page.evaluate(s => window.testEmit('usage-updated', s), data);
       await banner.waitFor({ state: 'hidden' });
     }

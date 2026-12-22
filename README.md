@@ -35,6 +35,15 @@ Add accounts in **Settings → Accounts**: SlopBar opens the CLI's own sign-in (
 >
 > When the Windows CLI and a detected desktop account differ, the flyout and Settings show both. **Guide desktop sign-in after Use** can open Claude Desktop or Antigravity for you to sign in. Gemini CLI and Antigravity have separate sign-ins. Restart running Codex sessions to pick up a shared CLI login. Use does not change a separate ChatGPT session.
 
+### Desktop and CLI accounts
+
+In **Settings → Data**, both new options start off. With both off, SlopBar shows a warning when it detects different accounts and leaves the CLI selection to you.
+
+- **Let the Windows CLI follow desktop account changes** watches Claude Desktop and Antigravity while SlopBar is running. After two consistent readings of a changed account, SlopBar selects its matching saved Claude Code or Gemini CLI login on Windows. It skips a missing or ended sign-in, ambiguous organization, lease, project pin or newer manual choice. It leaves WSL alone. A desktop sign-in cannot renew a separate CLI login. Signing back into the same desktop account may leave no detectable change.
+- **Allow different desktop and CLI accounts** shows both account names without a warning, turns off following and pauses desktop guidance. Turning it off restores the prior guidance preference. Choosing either option turns off the other.
+
+Neither option creates an independent login for an app that already shares the same CLI configuration, such as Codex. A separate ChatGPT session stays independent.
+
 ### Turning sharing on
 
 In-use sharing needs a place all your computers reach: a folder a sync app mirrors (OneDrive, Dropbox, Google Drive, iCloud Drive, Box), or a cloud remote through rclone. On a computer with neither, **Set up** in Settings → Data → Other computers (also in the getting-started guide) does it in one go: it downloads rclone if no recent copy is installed (one fixed release, checked against its published SHA-256, into SlopBar's own folder; on a network that blocks it, the setup says how, such as a certificate Windows doesn't trust or a web filter's page), opens Dropbox's page in your browser for you to sign in and click **Allow** (a notification offers it too; Settings turns either off), then turns sharing on and lists the other computers it finds there. Use the same Dropbox account on every computer. rclone keeps the Dropbox token in its own config, so SlopBar never sees it; rclone's access covers your whole Dropbox, while SlopBar only uses its `SlopBar` folder there. Agents do the same with the `setup_sharing` tool, also for another of your computers over SSH: the page opens on that computer's screen, as if you had clicked Set up there.

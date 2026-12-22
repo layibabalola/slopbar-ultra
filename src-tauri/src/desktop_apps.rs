@@ -28,6 +28,8 @@ use serde::Serialize;
 use crate::accounts::Provider;
 use crate::model::{AccountUsage, SeatDrift};
 
+pub(crate) mod follow;
+
 /// How remote machines (through presence) and the UI name the desktop app as a place in use.
 pub const PLACE: &str = "Desktop app";
 
@@ -374,6 +376,66 @@ mod tests {
         })).unwrap();
         a.active = !sources.is_empty();
         a
+    }
+
+    #[test]
+    fn desktop_follow_requires_a_stable_change_and_respects_a_newer_use() {
+        let a = Some(Signed::ClaudeAccount("a".into()));
+        let b = Some(Signed::ClaudeAccount("b".into()));
+        let mut w = follow::Watch::default();
+        for sample in [a.clone(), a.clone(), None, a.clone(), b.clone(), a.clone(), b.clone()] {
+            assert_eq!(w.observe(sample, None), None);
+        }
+        assert_eq!(w.observe(b.clone(), None), b);
+        assert_eq!(w.observe(b.clone(), None), None);
+        assert_eq!(w.observe(a.clone(), None), None);
+        let newer = Some(Instant::now());
+        assert_eq!(w.observe(a.clone(), newer), None);
+        assert_eq!(w.observe(a, newer), None);
+        assert_eq!(w.observe(None, newer), None);
+        assert_eq!(w.observe(b.clone(), newer), None);
+        assert_eq!(w.observe(b.clone(), newer), b);
+    }
+
+    #[test]
+    fn follow_only_selects_one_unleased_usable_native_account() {
+        let p = Provider::Claude;
+        let target = Signed::ClaudeAccount("b".into());
+        let base = [account(p, "a:one", "a@example.invalid", &["Windows"]), account(p, "b:one", "b@example.invalid", &[])];
+        assert_eq!(follow::selection(&base, p, &target), Some(("a:one", "b:one")));
+        assert_eq!(follow::selection(&base, p, &Signed::ClaudeAccount("a".into())), None);
+        for reason in ["unknown", "ambiguous", "ended", "reserved", "busy", "WSL", "signed out"] {
+            let mut rows = base.to_vec();
+            match reason {
+                "unknown" => { rows.pop(); }
+                "ambiguous" => rows.push(account(p, "b:two", "b@example.invalid", &[])),
+                "ended" => rows[1].cli_renewal = Some(crate::model::RenewalKind::Ended),
+                "reserved" => rows[1].leased = Some("job".into()),
+                "busy" => rows[0].leased = Some("job".into()),
+                "WSL" => rows[0].sources = vec!["WSL: Linux".into()],
+                _ => rows[0].active = false,
+            }
+            assert_eq!(follow::selection(&rows, p, &target), None, "{reason}");
+        }
+    }
+
+    #[test]
+    fn desktop_follow_needs_a_saved_gemini_cli_account_and_skips_codex() {
+        let p = Provider::Gemini;
+        let mut settings = crate::settings::Settings::default();
+        assert!(!follow::enabled(&settings, p));
+        settings.follow_desktop = true;
+        assert!(follow::enabled(&settings, p));
+        assert!(!follow::enabled(&settings, Provider::Codex));
+        settings.separate_accounts = true;
+        assert!(!follow::enabled(&settings, p));
+        let mut list = vec![account(p, "old", "a@example.invalid", &["Windows"]),
+            account(p, "antigravity:b@example.invalid", "b@example.invalid", &[])];
+        let desktop = Signed::GeminiEmail("B@example.invalid".into());
+        assert_eq!(follow::selection(&list, p, &desktop), None);
+        list.push(account(p, "new", "b@example.invalid", &[]));
+        assert_eq!(follow::selection(&list, p, &desktop), Some(("old", "new")));
+        assert_eq!(follow::selection(&list, p, &Signed::SharesCli), None);
     }
 
     #[test]

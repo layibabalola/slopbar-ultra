@@ -134,6 +134,24 @@ mod tests {
     }
 
     #[test]
+    fn follow_rechecks_the_saved_cli_identity_and_expiration_before_writing() {
+        use crate::desktop_apps::{follow::usable, Signed};
+        let mut target = account("requested");
+        let desktop = Signed::ClaudeAccount("requested".into());
+        assert!(usable(&target, &desktop));
+        assert!(!usable(&target, &Signed::ClaudeAccount("other".into())));
+        target.data["credentials"]["claudeAiOauth"]["refreshTokenExpiresAt"] = json!(1_704_067_200_000_i64);
+        assert!(!usable(&target, &desktop));
+        let google = Signed::GeminiEmail("google@example.invalid".into());
+        assert!(!usable(&antigravity_slot("google@example.invalid"), &google));
+        let mut cli = gemini_slot(json!({"access_token":"synthetic","expiry_date":1}),
+            Some(json!({"active":"google@example.invalid"}))).unwrap();
+        assert!(!usable(&cli, &google));
+        cli.data["oauth_creds"]["refresh_token"] = json!("synthetic");
+        assert!(usable(&cli, &google));
+    }
+
+    #[test]
     fn use_reads_back_codex_and_gemini_and_rejects_desktop_only_accounts() {
         let dir = TempDir::new();
         let source = profile_source(&dir.0);

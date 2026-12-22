@@ -750,13 +750,14 @@ pub fn capture(sources: &[Source]) -> Active {
 }
 
 /// Signs every source where the provider is installed into the account `id`.
-pub fn switch(sources: &[Source], provider: Provider, id: &str, manual: bool) -> Result<SwitchCheck, String> {
+pub fn switch(sources: &[Source], provider: Provider, id: &str, manual: bool,
+    follow: Option<&crate::desktop_apps::follow::Change>) -> Result<SwitchCheck, String> {
     // Sync live logins first: the account being left may have refreshed its tokens.
-    capture(sources);
+    if follow.is_none() { capture(sources); }
     // Where no source has the CLI's folder: a CLI installed on Windows but not run yet gets one,
     // signed in to this account (never for the Claude desktop app's own copy: the app makes its
     // folder). Looked for before the vault is locked: it can wait on an offline network folder.
-    let unused_cli = sources.iter().all(|s| !installed(provider, s))
+    let unused_cli = follow.is_none() && sources.iter().all(|s| !installed(provider, s))
         && crate::cli::find(provider).is_some_and(|f| f.kind != crate::cli::Kind::DesktopApp);
     let _guard = VAULT.lock().unwrap();
     let slots = load_slots();
@@ -766,6 +767,17 @@ pub fn switch(sources: &[Source], provider: Provider, id: &str, manual: bool) ->
         .ok_or("account not found")?;
     if target.is_antigravity() {
         return Err("antigravity_guided_switch".into());
+    }
+    if let Some(change) = follow {
+        use crate::desktop_apps::follow;
+        let [source] = sources else { return Err("switch_superseded".into()) };
+        if source.distro.is_some() || !follow::usable(&target, &change.identity)
+            || follow::read(provider).as_ref() != Some(&change.identity) {
+            return Err("switch_superseded".into());
+        }
+        let live = read_login(provider, source, &slots)
+            .filter(|s| s.id == change.previous).ok_or("switch_superseded")?;
+        save_slot(&live).map_err(|_| "storage")?;
     }
     // A project profile holding this account hands its (possibly newer) login over first, so
     // the account is never signed in at two places at once (see "Project profiles" below).
