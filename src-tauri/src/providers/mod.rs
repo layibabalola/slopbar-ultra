@@ -338,12 +338,12 @@ async fn fetch_one(client: &reqwest::Client, slot: &Slot, monitor: &Monitor, act
 }
 
 async fn fetch_one_with(client: &reqwest::Client, slot: &Slot, monitor: &Monitor, active: bool, ask_resets: bool, usage: &impl Usage) -> Result<Fetched, String> {
-    let result = fetch_session(client, slot, monitor, ask_resets, usage).await;
+    let result = fetch_session(client, slot, monitor, active, ask_resets, usage).await;
     // Only the currently captured CLI login may supply a fallback access token.
     // Read usage once; never renew or revoke that login, and never bypass a 429.
     match result {
         Err(error) if active && monitor.connected(slot) && slot.is_antigravity() && !error.starts_with("rate_limited") => {
-            // Active Antigravity slots can always poll live 5h/weekly quotas via `agy usage --json`
+            // Active Antigravity slots with a matching CLI login can poll live 5h/weekly quotas
             // even if Google's Code Assist API rejects a consumer account without a GCP project.
             match observed_usage(usage, monitor, slot, "", None, Origin::ActiveCliFallback, ask_resets).await {
                 Ok(mut live) => {
@@ -376,10 +376,11 @@ async fn fetch_one_with(client: &reqwest::Client, slot: &Slot, monitor: &Monitor
     }
 }
 
-async fn fetch_session(client: &reqwest::Client, slot: &Slot, monitor: &Monitor, ask_resets: bool, usage: &impl Usage) -> Result<Fetched, String> {
+async fn fetch_session(client: &reqwest::Client, slot: &Slot, monitor: &Monitor, active: bool, ask_resets: bool, usage: &impl Usage) -> Result<Fetched, String> {
     let owned = monitor.connected(slot);
-    // Antigravity keyring-backed slots poll via `agy usage --json` directly without an OAuth JSON file.
+    // agy has one machine-local login. Never start it for each saved account on refresh.
     if !owned && slot.is_antigravity() {
+        if !active { return Err("monitor_setup".into()); }
         return observed_usage(usage, monitor, slot, "", None, Origin::Cli, ask_resets).await;
     }
     let (token, account) = if owned {
@@ -425,7 +426,7 @@ async fn fetch_token(client: &reqwest::Client, slot: &Slot, provider: Provider, 
         Provider::Codex => codex::fetch(client, token, account, observe)
             .await.map(|u| Fetched { windows: u.windows, credits: u.credits, resets: Some(u.resets), resets_withheld: false, resets_refused: false,
                 monitor_error: None, billing: u.billing, extra_usage: None }),
-        Provider::Gemini if slot.is_antigravity() && token.is_empty() => gemini::fetch_antigravity(observe)
+        Provider::Gemini if slot.is_antigravity() && token.is_empty() => gemini::fetch_antigravity(slot.email.as_deref(), observe)
             .await.map(|u| Fetched { windows: u.windows, credits: None, resets: Some(vec![]), resets_withheld: false, resets_refused: false,
                 monitor_error: None, billing: u.billing, extra_usage: None }),
         Provider::Gemini => gemini::fetch(client, token, slot, observe)
@@ -812,9 +813,16 @@ mod tests {
                 "expiry_date": (Utc::now() + chrono::Duration::hours(1)).timestamp_millis(),
             } }),
         };
-        monitor.connect(&expected, &verified, &[]).await.unwrap();
         let usage = AntigravityFallback(std::sync::Mutex::new(vec![]));
-        let live = fetch_one_with(&crate::net::builder().build().unwrap(), &expected, &monitor, true, false, &usage).await.unwrap();
+        let client = crate::net::builder().build().unwrap();
+        let inactive = fetch_one_with(&client, &expected, &monitor, false, false, &usage).await;
+        assert_eq!(inactive.err().as_deref(), Some("monitor_setup"));
+        assert!(usage.0.lock().unwrap().is_empty());
+        monitor.connect(&expected, &verified, &[]).await.unwrap();
+        let inactive = fetch_one_with(&client, &expected, &monitor, false, false, &usage).await;
+        assert_eq!(inactive.err().as_deref(), Some("http_403"));
+        assert_eq!(std::mem::take(&mut *usage.0.lock().unwrap()), ["gm-oauth-access"]);
+        let live = fetch_one_with(&client, &expected, &monitor, true, false, &usage).await.unwrap();
         assert_eq!(usage.0.lock().unwrap().as_slice(), ["gm-oauth-access", ""]);
         assert_eq!(live.windows[0].used_percent, 22.0);
         assert!(live.monitor_error.is_none(), "http_403 on consumer Antigravity without Code Assist project does not poison live agy usage");

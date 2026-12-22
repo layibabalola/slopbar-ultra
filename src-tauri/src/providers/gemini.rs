@@ -287,44 +287,71 @@ pub async fn fetch(
     Ok(GeminiUsage { windows, billing })
 }
 
-/// Fetches Gemini quota from the local Antigravity CLI (`agy usage --json`, falling back to
-/// `agy -p /usage --output-format json` for older `agy` releases such as 1.5.20).
-pub async fn fetch_antigravity(observe: &super::evidence::Observer<'_>) -> Result<GeminiUsage, String> {
+// A background refresh must never start a prompt (`agy -p /usage` can open Google sign-in).
+// Desktop's last login does not establish that the CLI is signed in to the same account.
+#[derive(Default)]
+struct AgyPoll {
+    timed_out: Option<String>,
+}
+
+impl AgyPoll {
+    fn read(&mut self, email: &str, mut run: impl FnMut(&[&str]) -> Result<Vec<u8>, &'static str>) -> Result<Vec<u8>, &'static str> {
+        // 1.5.x has no status-only login. Don't pass login arguments to an older CLI.
+        let version = run(&["--version"])?;
+        let version = std::str::from_utf8(&version).unwrap_or_default().trim();
+        let mut parts = version.split('.');
+        if parts.next() != Some("1") || !matches!(parts.next().and_then(|s| s.parse::<u32>().ok()), Some(6..))
+            || parts.next().and_then(|s| s.parse::<u32>().ok()).is_none() || parts.next().is_some() {
+            return Err("monitor_setup");
+        }
+        let status = match run(&["login", "--status"]) {
+            Ok(status) => status,
+            Err("token_invalid") => {
+                self.timed_out = None;
+                return Err("monitor_setup");
+            }
+            Err(error) => return Err(error),
+        };
+        let signed_in = std::str::from_utf8(&status).ok()
+            .and_then(|s| s.trim().strip_prefix("Signed in as "))
+            .and_then(|s| s.split_whitespace().next());
+        if !signed_in.is_some_and(|user| user.eq_ignore_ascii_case(email)) {
+            return Err("monitor_setup");
+        }
+        // A stale login may still pass --status but leave usage waiting for the browser.
+        // After a timeout only check status until we see a sign-out or SlopBar restarts.
+        if self.timed_out.as_deref().is_some_and(|e| e.eq_ignore_ascii_case(email)) {
+            return Err("timeout");
+        }
+        let result = run(&["usage", "--json"]);
+        self.timed_out = matches!(result, Err("timeout")).then(|| email.to_owned());
+        result
+    }
+}
+
+pub async fn fetch_antigravity(email: Option<&str>, observe: &super::evidence::Observer<'_>) -> Result<GeminiUsage, String> {
+    let email = email.filter(|s| !s.is_empty()).ok_or("monitor_setup")?.to_owned();
     let Some(exe) = crate::cli::find_antigravity() else {
         return Err("CLI not found".into());
     };
     let out = tokio::task::spawn_blocking(move || {
-        let run = |args: &[&str]| {
+        static POLL: std::sync::Mutex<AgyPoll> = std::sync::Mutex::new(AgyPoll { timed_out: None });
+        let mut poll = POLL.lock().unwrap_or_else(|e| e.into_inner());
+        poll.read(&email, |args| {
             let mut cmd = crate::sources::command(&exe.to_string_lossy());
             cmd.args(args)
                 .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
-            crate::sources::output_within(&mut cmd, std::time::Duration::from_secs(15))
-        };
-        let first = run(&["usage", "--json"]);
-        if first.as_ref().is_some_and(|o| o.status.success()) {
-            return first;
-        }
-        // Older `agy` releases (e.g. WinGet 1.5.20) reject bare `usage` with exit code 2
-        // and require `-p /usage --output-format json`.
-        match run(&["-p", "/usage", "--output-format", "json"]) {
-            Some(o) if o.status.success() => Some(o),
-            other => first.or(other),
-        }
+            let out = crate::sources::output_within(&mut cmd, std::time::Duration::from_secs(15)).ok_or("timeout")?;
+            out.status.success().then_some(out.stdout).ok_or("token_invalid")
+        })
     })
     .await
-    .map_err(|_| {
+    .unwrap_or(Err("bad_response"))
+    .map_err(|error| {
         observe(super::evidence::Evidence::outcome(super::evidence::Endpoint::GeminiAgyUsage, None));
-        "bad_response".to_string()
+        error.to_string()
     })?;
-    let Some(out) = out else {
-        observe(super::evidence::Evidence::outcome(super::evidence::Endpoint::GeminiAgyUsage, None));
-        return Err("timeout".into());
-    };
-    if !out.status.success() {
-        observe(super::evidence::Evidence::outcome(super::evidence::Endpoint::GeminiAgyUsage, None));
-        return Err("token_invalid".into());
-    }
-    let raw: Value = serde_json::from_slice(&out.stdout).map_err(|_| {
+    let raw: Value = serde_json::from_slice(&out).map_err(|_| {
         observe(super::evidence::Evidence::outcome(super::evidence::Endpoint::GeminiAgyUsage, Some(200)));
         "bad_response".to_string()
     })?;
@@ -336,6 +363,74 @@ pub async fn fetch_antigravity(observe: &super::evidence::Observer<'_>) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const EMAIL: &str = "person@example.invalid";
+    const STATUS: &[u8] = b"Signed in as Person@example.invalid (test plan)\r\n";
+
+    #[test]
+    fn agy_never_asks_legacy_or_unknown_clis_to_log_in() {
+        for version in ["1.5.20", "1.5.25", "1.5.26", "", "unknown", "1.6.unknown"] {
+            let result = AgyPoll::default().read(EMAIL, |args| {
+                assert_eq!(args, ["--version"]);
+                Ok(version.as_bytes().to_vec())
+            });
+            assert_eq!(result, Err("monitor_setup"));
+        }
+    }
+
+    #[test]
+    fn agy_skips_usage_without_a_matching_signed_in_cli() {
+        let mut poll = AgyPoll::default();
+        for status in [
+            Err("token_invalid"), Err("timeout"), Ok(Vec::new()),
+            Ok(b"Signed in as other@example.invalid".to_vec()),
+            Ok(b"Signed in as person@example.invalid.extra".to_vec()),
+            Ok(b"Sign in as person@example.invalid".to_vec()),
+        ] {
+            let mut calls = 0;
+            let result = poll.read(EMAIL, |args| {
+                if args == ["--version"] { return Ok(b"1.6.0\r\n".to_vec()); }
+                calls += 1;
+                assert_eq!(args, ["login", "--status"]);
+                status.clone()
+            });
+            assert!(result.is_err());
+            assert_eq!(calls, 1);
+        }
+    }
+
+    #[test]
+    fn agy_does_not_start_prompt_mode_or_repeat_a_stalled_usage_check() {
+        let mut poll = AgyPoll::default();
+        let mut calls = Vec::new();
+        for outcome in [Ok(b"{}".to_vec()), Err("token_invalid"), Err("timeout")] {
+            let result = poll.read(EMAIL, |args| {
+                if args == ["--version"] { return Ok(b"1.6.0".to_vec()); }
+                calls.push(args.join(" "));
+                if args == ["login", "--status"] { Ok(STATUS.to_vec()) } else { outcome.clone() }
+            });
+            assert_eq!(result, outcome);
+            assert_eq!(std::mem::take(&mut calls), ["login --status", "usage --json"]);
+        }
+        for _ in 0..32 {
+            assert_eq!(poll.read(EMAIL, |args| {
+                if args == ["--version"] { return Ok(b"1.6.0".to_vec()); }
+                assert_eq!(args, ["login", "--status"]);
+                Ok(STATUS.to_vec())
+            }), Err("timeout"));
+        }
+        assert_eq!(poll.read(EMAIL, |args| match args {
+            ["--version"] => Ok(b"1.6.0".to_vec()),
+            ["login", "--status"] => Err("token_invalid"),
+            _ => panic!("unexpected CLI command"),
+        }), Err("monitor_setup"));
+        assert_eq!(poll.read(EMAIL, |args| match args {
+            ["--version"] => Ok(b"1.6.0".to_vec()),
+            ["login", "--status"] => Ok(STATUS.to_vec()),
+            ["usage", "--json"] => Ok(b"{}".to_vec()),
+            _ => panic!("unexpected CLI command"),
+        }), Ok(b"{}".to_vec()));
+    }
 
     #[test]
     fn parses_gemini_cli_retrieve_user_quota_buckets() {
