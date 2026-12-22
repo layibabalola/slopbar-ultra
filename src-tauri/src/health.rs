@@ -179,7 +179,7 @@ pub struct Inputs<'a> {
     pub notifications: Notifications,
     /// Settings: Connect monitoring automatically.
     pub auto_connect: bool,
-    pub separate_accounts: bool,
+    pub desktop: crate::settings::DesktopPreferences,
     /// Saved sign-ins still stored as plaintext (see `accounts::migrate_vault`).
     pub vault_plaintext: usize,
     /// SlopBar's processes in this Windows session, when they could be listed.
@@ -761,7 +761,8 @@ pub fn checks(inputs: &Inputs, now: DateTime<Utc>) -> Report {
 
     // The CLI and the desktop app on this machine on different accounts (one check per app).
     let mut drifted = vec![];
-    for a in inputs.accounts.iter().filter(|a| !inputs.separate_accounts && a.active && !a.desktop) {
+    for a in inputs.accounts.iter().filter(|a| a.active && !a.desktop
+        && inputs.desktop.mode(a.provider) != crate::settings::DesktopMode::Separate) {
         let Some(d) = &a.seats else { continue };
         if drifted.contains(&a.provider) {
             continue;
@@ -843,7 +844,7 @@ mod tests {
         journal: Journal,
         notifications: Notifications,
         auto_connect: bool,
-        separate_accounts: bool,
+        desktop: crate::settings::DesktopPreferences,
         vault_plaintext: usize,
         processes: Option<crate::instance::Processes>,
         disk: Option<Disk>,
@@ -863,7 +864,7 @@ mod tests {
                 journal: Journal { started: true, write_attempts: 4, storage_errors: 0, last_write_ok: Some(true), history_unreadable: false },
                 notifications: Notifications { registered: Some(true), app_enabled: None, system_enabled: None, any_wanted: true },
                 auto_connect: true,
-                separate_accounts: false,
+                desktop: Default::default(),
                 vault_plaintext: 0,
                 processes: Some(crate::instance::Processes { instances: 1, mcp_servers: 3 }),
                 disk: None,
@@ -874,7 +875,7 @@ mod tests {
 
         fn run(&self) -> Report {
             checks(&Inputs { accounts: &self.accounts, monitoring: &self.monitoring, refresh_minutes: 5, last_success: self.last_success,
-                separate_accounts: self.separate_accounts,
+                desktop: self.desktop,
                 door: self.door, sharing: &self.sharing, roster: self.roster, journal: self.journal, notifications: self.notifications, auto_connect: self.auto_connect,
                 vault_plaintext: self.vault_plaintext, processes: self.processes, disk: self.disk, wsl: self.wsl.clone(), other_computers: self.other_computers }, now())
         }
@@ -1579,8 +1580,14 @@ mod tests {
         let c = r.checks.iter().find(|c| c.id.starts_with("desktop_drift:")).unwrap();
         assert_eq!(c.status, Status::Warning);
         assert!(c.reason.starts_with("CLI: a · Desktop: an account SlopBar does not have"), "{}", c.reason);
-        case.separate_accounts = true;
+        case.desktop.claude_desktop.mode = crate::settings::DesktopMode::Separate;
         assert!(case.run().checks.iter().all(|c| !c.id.starts_with("desktop_drift:")));
+        case.accounts[1].provider = Provider::Gemini;
+        case.accounts[1].active = true;
+        case.accounts[1].seats = Some(crate::model::SeatDrift { app: "Antigravity".into(), cli: Some("b".into()), desktop: None });
+        let report = case.run();
+        assert_eq!(find(&report, "desktop_drift:gemini").status, Status::Warning);
+        assert!(report.checks.iter().all(|c| c.id != "desktop_drift:claude"));
     }
 
     #[test]

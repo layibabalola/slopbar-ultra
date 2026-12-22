@@ -37,12 +37,13 @@ Add accounts in **Settings → Accounts**: SlopBar opens the CLI's own sign-in (
 
 ### Desktop and CLI accounts
 
-In **Settings → Data**, both new options start off. With both off, SlopBar shows a warning when it detects different accounts and leaves the CLI selection to you.
+In **Settings → Data → Desktop and CLI accounts**, choose a mode separately for **Claude Code · Claude Desktop** and **Gemini CLI · Antigravity**. Both start on **Warn when different**. Upgrading copies your previous global choice to each provider.
 
-- **Let the Windows CLI follow desktop account changes** watches Claude Desktop and Antigravity while SlopBar is running. After two consistent readings of a changed account, SlopBar selects its matching saved Claude Code or Gemini CLI login on Windows. It skips a missing or ended sign-in, ambiguous organization, lease, project pin or newer manual choice. It leaves WSL alone. A desktop sign-in cannot renew a separate CLI login. Signing back into the same desktop account may leave no detectable change.
-- **Allow different desktop and CLI accounts** shows both account names without a warning, turns off following and pauses desktop guidance. Turning it off restores the prior guidance preference. Choosing either option turns off the other.
+- **Warn when different** shows both account names and a warning. You choose the CLI account with **Use**.
+- **Follow desktop** selects the matching saved Windows CLI login after two consistent readings of a desktop account change. **Use** still changes the CLI directly. Following waits for a new desktop account change, skips ambiguous organizations, expired sign-ins, leased or pinned accounts and newer manual choices, and leaves WSL alone. Signing back into the same desktop account may leave no detectable change. Desktop sign-in cannot renew a separate CLI login.
+- **Keep separate** shows both accounts without a warning. **Use** changes only the CLI. Desktop guidance pauses for that provider and resumes its previous setting when you leave this mode.
 
-Neither option creates an independent login for an app that already shares the same CLI configuration, such as Codex. A separate ChatGPT session stays independent.
+Each provider has its own **Guide desktop sign-in after Use** switch. For example, select **Follow desktop** for Claude and **Keep separate** for Gemini. Codex has a separate restart reminder for shared CLI logins. A separate ChatGPT session stays independent.
 
 ### Turning sharing on
 

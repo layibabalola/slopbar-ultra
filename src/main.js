@@ -161,8 +161,8 @@ function overlapLine(a) {
 
 // The CLI and the desktop app here on different accounts, on the full card.
 function seatsLine(a) {
-  if (current?.separate_accounts) return "";
   const s = seatsText(a);
+  if (!s.chip) return "";
   return s.line ? `<div class="overlap seats" role="note" title="${esc(s.line)}"><span class="overlap-icon" aria-hidden="true"></span><span>${esc(s.line)}</span></div>` : "";
 }
 
@@ -199,9 +199,19 @@ function renderDetails(snap) {
   notice.textContent = toast ?? "";
   notice.hidden = !toast;
   const drift = document.getElementById("desktop-drift");
-  drift.classList.toggle("separate", !!current?.separate_accounts);
-  drift.textContent = driftLines(snap.accounts);
-  drift.hidden = !drift.textContent;
+  const seen = new Set();
+  const notices = [];
+  for (const a of snap.accounts) {
+    if (!a.seats || seen.has(a.provider)) continue;
+    const line = document.createElement("div");
+    line.dataset.provider = a.provider;
+    line.classList.toggle("separate", !seatsText(a).chip);
+    line.textContent = driftLines([a]);
+    notices.push(line);
+    seen.add(a.provider);
+  }
+  drift.replaceChildren(...notices);
+  drift.hidden = !notices.length;
   $updated.textContent = snap.updated_at ? time(snap.updated_at) : "";
   renderCompactOffer(snap);
   if (!snap.accounts.length) {

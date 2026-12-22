@@ -299,32 +299,46 @@ async function setup(page, label) {
       assert.match(await banner.innerText(), /CLI: new@example.invalid · Desktop: old@example.invalid/);
       assert.equal(await target.count(), 0);
       if (page === settings) {
-        const follow = settings.locator('#follow-desktop');
-        const separate = settings.locator('#separate-accounts');
+        const claude = settings.locator('#desktop-claude');
+        const gemini = settings.locator('#desktop-gemini');
+        const guide = settings.locator('#guide-gemini');
         await settings.locator('[data-page="data"]').click();
-        assert.equal(await follow.isChecked(), false);
-        assert.equal(await separate.isChecked(), false);
-        await follow.check();
-        await separate.check();
-        assert.equal(await follow.isChecked(), false);
-        assert.equal(await settings.locator('#switch-desktop').isDisabled(), true);
-        assert.equal(await banner.count(), 0);
-        assert.match(await settings.locator('.notice.separate').innerText(), /CLI: new@example.invalid · Desktop: old@example.invalid/);
-        await follow.check();
-        assert.equal(await separate.isChecked(), false);
-        assert.equal(await settings.locator('#switch-desktop').isDisabled(), false);
-        await follow.uncheck();
+        assert.equal(await claude.inputValue(), 'warn');
+        assert.equal(await gemini.inputValue(), 'warn');
+        await guide.check();
+        await claude.selectOption('follow');
+        await gemini.selectOption('separate');
+        assert.equal(await claude.inputValue(), 'follow');
+        assert.equal(await guide.isDisabled(), true);
+        assert.equal(await guide.isChecked(), false);
+        assert.equal(await settings.locator('#guide-claude').isDisabled(), false);
+        await settings.locator('#codex-restart').check();
+        const saved = await settings.evaluate(() => window.testCalls.filter(c => c.command === 'save_settings').at(-1).args.settings);
+        assert.equal(saved.claude_desktop.mode, 'follow');
+        assert.equal(saved.gemini_desktop.mode, 'separate');
+        assert.equal(saved.gemini_desktop.guide_after_use, true);
+        assert.equal(saved.codex_restart_reminder, true);
+        assert.equal(await settings.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+        await gemini.selectOption('warn');
+        assert.equal(await guide.isChecked(), true, 'guidance preference preserved');
+        await gemini.selectOption('separate');
         await settings.locator('[data-page="accounts"]').click();
         await banner.waitFor();
       } else {
         await panel.evaluate(async () => {
           const settings = await window.__TAURI__.core.invoke('get_settings');
-          window.testEmit('settings-changed', { ...settings, separate_accounts: true });
+          window.testEmit('settings-changed', { ...settings, claude_desktop: { mode: 'follow' }, gemini_desktop: { mode: 'separate' } });
         });
-        assert.doesNotMatch(await banner.innerText(), /Desktop app differs/);
-        assert.match(await banner.innerText(), /CLI: new@example.invalid · Desktop: old@example.invalid/);
-        assert.equal(await panel.locator('.overlap.seats').count(), 0);
       }
+      const mixed = structuredClone(drift);
+      mixed.accounts.push({ ...mixed.accounts[0], id: 'gemini-id', provider: 'gemini',
+        seats: { app: 'Antigravity', cli: 'cli@example.invalid', desktop: 'app@example.invalid' } });
+      await page.evaluate(s => window.testEmit('usage-updated', s), mixed);
+      const warning = page.locator(page === settings ? '.notice.drift' : '#desktop-drift [data-provider="claude"]');
+      const neutral = page.locator(page === settings ? '.notice.separate' : '#desktop-drift .separate');
+      assert.match(await warning.innerText(), /Claude Desktop · Desktop app differs/);
+      assert.match(await neutral.innerText(), /CLI: cli@example.invalid · Desktop: app@example.invalid/);
+      assert.doesNotMatch(await neutral.innerText(), /Desktop app differs/);
       await page.evaluate(s => window.testEmit('usage-updated', s), data);
       await banner.waitFor({ state: 'hidden' });
     }

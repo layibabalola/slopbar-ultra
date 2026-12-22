@@ -47,6 +47,8 @@ test("a shared Codex login needs a restart and the Gemini prompt names Antigravi
     desktop: { status }, switched_to_requested: true,
   }, provider, "a");
   assert.match(feedback("codex", "shared"), /Restart the Codex app.*demo/);
+  assert.equal(switchFeedback({ accounts: [{ provider: "codex", id: "a", active: true, desktop: true }],
+    switched_to_requested: true, desktop: { status: "off" } }, "codex", "a"), "");
   assert.match(feedback("gemini", "guided"), /Antigravity.*demo/);
   assert.match(feedback("claude", "guided"), /Claude Desktop.*demo/);
 });

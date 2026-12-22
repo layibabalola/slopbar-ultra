@@ -23,7 +23,7 @@ export function switchFeedback(reply, provider, id) {
   if (reply.switched_to_requested !== true || !account?.active) return t("switch_unverified");
   const name = account.alias || account.email || t("unknownAccount");
   if (account.seats) return seatsText(account).chip ? seatsText(account).line : "";
-  if (provider === "codex" && (reply.desktop?.status === "shared" || account.desktop)) {
+  if (provider === "codex" && reply.desktop?.status === "shared") {
     return t("codexRestartTitle", { name });
   }
   if (reply.desktop?.status === "guided") {

@@ -124,6 +124,77 @@ pub struct Subscription {
     pub cancel_after: Option<chrono::NaiveDate>,
 }
 
+/// Each independent desktop identity has exactly one drift policy. Unknown
+/// stored policies should not opt users into automatic switching.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DesktopMode {
+    Follow,
+    Separate,
+    #[default]
+    #[serde(other)]
+    Warn,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DesktopRule {
+    pub mode: DesktopMode,
+    pub guide_after_use: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "StoredDesktop")]
+pub struct DesktopPreferences {
+    pub claude_desktop: DesktopRule,
+    pub gemini_desktop: DesktopRule,
+    pub codex_restart_reminder: bool,
+}
+
+/// Old settings and backups used three global switches. Only write the new
+/// keys, so an older reader won't mistake an object for one of its booleans.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct StoredDesktop {
+    claude_desktop: Option<DesktopRule>,
+    gemini_desktop: Option<DesktopRule>,
+    codex_restart_reminder: Option<bool>,
+    follow_desktop: bool,
+    separate_accounts: bool,
+    switch_desktop: bool,
+}
+
+impl From<StoredDesktop> for DesktopPreferences {
+    fn from(stored: StoredDesktop) -> Self {
+        let mode = if stored.separate_accounts { DesktopMode::Separate }
+            else if stored.follow_desktop { DesktopMode::Follow } else { DesktopMode::Warn };
+        let previous = DesktopRule { mode, guide_after_use: stored.switch_desktop };
+        Self {
+            claude_desktop: stored.claude_desktop.unwrap_or(previous),
+            gemini_desktop: stored.gemini_desktop.unwrap_or(previous),
+            codex_restart_reminder: stored.codex_restart_reminder.unwrap_or(stored.switch_desktop && !stored.separate_accounts),
+        }
+    }
+}
+
+impl DesktopPreferences {
+    pub fn mode(self, provider: Provider) -> DesktopMode {
+        match provider {
+            Provider::Claude => self.claude_desktop.mode,
+            Provider::Gemini => self.gemini_desktop.mode,
+            Provider::Codex => DesktopMode::Warn,
+        }
+    }
+
+    pub fn guide(self, provider: Provider) -> bool {
+        self.mode(provider) != DesktopMode::Separate && match provider {
+            Provider::Claude => self.claude_desktop.guide_after_use,
+            Provider::Gemini => self.gemini_desktop.guide_after_use,
+            Provider::Codex => self.codex_restart_reminder,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -211,14 +282,8 @@ pub struct Settings {
     /// whose own monitoring sign-in ended shows this one's (`roster::Reading`). Others' readings and
     /// use are shown either way.
     pub share_readings: bool,
-    /// Use (and switch_account) also moves this machine's desktop app onto the account: guided for
-    /// Claude Desktop (it has no supported way to be signed in from outside), and a reminder to
-    /// restart the Codex app, which shares the CLI's sign-in (see `desktop_apps`). Off until proven.
-    pub switch_desktop: bool,
-    /// Follow a newly observed desktop account using an existing Windows CLI login.
-    pub follow_desktop: bool,
-    /// Deliberately independent CLI and desktop accounts. Keep identities visible.
-    pub separate_accounts: bool,
+    #[serde(flatten)]
+    pub desktop: DesktopPreferences,
     /// A sharing setup (here, or one this computer finishes for another) opens Dropbox's page in
     /// the default browser by itself. Off: it waits for the notification or the setup's button.
     pub sharing_open_browser: bool,
@@ -355,9 +420,7 @@ impl Default for Settings {
             signin_window: crate::signin::Window::Profile,
             account_roster: false,
             share_readings: true,
-            switch_desktop: false,
-            follow_desktop: false,
-            separate_accounts: false,
+            desktop: DesktopPreferences::default(),
             sharing_open_browser: true,
         }
     }
@@ -422,7 +485,7 @@ pub const LANGUAGES: [&str; 11] = ["auto", "en", "pt", "es", "fr", "de", "it", "
 /// Settings an agent may change; `last_version` is the app's own bookkeeping.
 /// `project_pins` has its own operations (see `pins`). update_settings' schema offers exactly
 /// these (`mcp::settings_patch_schema`), and run_on_machine some of them (`pairing::REMOTE_SETTINGS`).
-pub(crate) const PATCHABLE: [&str; 37] = ["rotate_at", "rotate_grace_minutes", "refresh_minutes", "providers", "language", "launch_at_login", "auto_update", "aliases", "balancer", "notifications", "subscriptions", "presence_folder", "presence_remote", "web_use", "unexpected_min_rise", "crash_records", "auto_connect_monitoring", "auto_connect_new_accounts", "calendar", "switcher_hotkey", "compact_hotkey", "spend", "burn", "phone", "compact_flyout", "compact_suggested", "account_order", "onboarding_dismissed", "native_widget", "wsl_accounts", "signin_window", "account_roster", "share_readings", "switch_desktop", "follow_desktop", "separate_accounts", "sharing_open_browser"];
+pub(crate) const PATCHABLE: [&str; 37] = ["rotate_at", "rotate_grace_minutes", "refresh_minutes", "providers", "language", "launch_at_login", "auto_update", "aliases", "balancer", "notifications", "subscriptions", "presence_folder", "presence_remote", "web_use", "unexpected_min_rise", "crash_records", "auto_connect_monitoring", "auto_connect_new_accounts", "calendar", "switcher_hotkey", "compact_hotkey", "spend", "burn", "phone", "compact_flyout", "compact_suggested", "account_order", "onboarding_dismissed", "native_widget", "wsl_accounts", "signin_window", "account_roster", "share_readings", "claude_desktop", "gemini_desktop", "codex_restart_reminder", "sharing_open_browser"];
 
 /// Modifier names a shortcut may use, as the Settings window writes them.
 const HOTKEY_MODIFIERS: [&str; 4] = ["Ctrl", "Alt", "Shift", "Win"];
@@ -530,11 +593,15 @@ pub fn patched(current: &Settings, patch: &serde_json::Value, updates_enabled: b
             return Err(format!("account_order must be one of {ACCOUNT_ORDERS:?}"));
         }
     }
+    for name in ["claude_desktop", "gemini_desktop"] {
+        if let Some(mode) = patch.get(name).and_then(|v| v.get("mode")).filter(|v| !v.is_null()) {
+            if !matches!(mode.as_str(), Some("warn" | "follow" | "separate")) {
+                return Err(format!("{name}.mode must be warn, follow or separate"));
+            }
+        }
+    }
     merge(&mut merged, patch, "", false)?;
     let mut next: Settings = serde_json::from_value(merged).map_err(|e| format!("invalid setting: {e}"))?;
-    if next.separate_accounts && next.follow_desktop {
-        return Err("separate_accounts and follow_desktop are mutually exclusive".into());
-    }
     // Only values this patch changes are checked, so a stored value the window can no longer
     // produce (an old auto_update, a long alias) never blocks unrelated changes.
     if next.refresh_minutes != current.refresh_minutes && !REFRESH_CHOICES.contains(&next.refresh_minutes) {
@@ -646,16 +713,43 @@ mod patch_tests {
     use serde_json::json;
 
     #[test]
-    fn desktop_preferences_are_opt_in_and_mutually_exclusive() {
-        let older: Settings = serde_json::from_value(json!({"switch_desktop":true})).unwrap();
-        for s in [Settings::default(), older] {
-            assert!(!s.follow_desktop && !s.separate_accounts);
-            let follow = patched(&s, &json!({"follow_desktop":true}), false).unwrap();
-            assert!(follow.follow_desktop);
-            assert!(patched(&follow, &json!({"separate_accounts":true}), false).is_err());
-            let separate = patched(&follow, &json!({"follow_desktop":false,"separate_accounts":true}), false).unwrap();
-            assert!(separate.separate_accounts && !separate.follow_desktop);
+    fn migrate_desktop_preferences_without_enabling_following() {
+        for follow in [false, true] {
+            for separate in [false, true] {
+                for guide in [false, true] {
+                    let old: Settings = serde_json::from_value(json!({"follow_desktop":follow, "separate_accounts":separate,
+                        "switch_desktop":guide, "language":"fr"})).unwrap();
+                    let mode = if separate { DesktopMode::Separate } else if follow { DesktopMode::Follow } else { DesktopMode::Warn };
+                    for p in [Provider::Claude, Provider::Gemini] {
+                        assert_eq!(old.desktop.mode(p), mode);
+                        assert_eq!(old.desktop.guide(p), guide && !separate);
+                    }
+                    assert_eq!(old.desktop.guide(Provider::Codex), guide && !separate);
+                    let saved = serde_json::to_value(&old).unwrap();
+                    assert!(saved.get("follow_desktop").is_none());
+                    let restored: Settings = serde_json::from_value(saved).unwrap();
+                    assert_eq!(restored.desktop, old.desktop);
+                    assert_eq!(restored.language, "fr");
+                }
+            }
         }
+    }
+
+    #[test]
+    fn desktop_patches_are_independent_and_reversible() {
+        let fresh: Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!(fresh.desktop, DesktopPreferences::default());
+        let mixed = patched(&fresh, &json!({"claude_desktop":{"mode":"follow", "guide_after_use":true},
+            "gemini_desktop":{"mode":"separate", "guide_after_use":true}}), false).unwrap();
+        assert_eq!(mixed.desktop.mode(Provider::Claude), DesktopMode::Follow);
+        assert!(mixed.desktop.guide(Provider::Claude));
+        assert!(!mixed.desktop.guide(Provider::Gemini) && !mixed.desktop.guide(Provider::Codex));
+        let changed = patched(&mixed, &json!({"gemini_desktop":{"mode":"warn"},"codex_restart_reminder":true}), false).unwrap();
+        assert_eq!(changed.desktop.claude_desktop, mixed.desktop.claude_desktop);
+        assert!(changed.desktop.guide(Provider::Gemini) && changed.desktop.guide(Provider::Codex));
+        assert!(patched(&mixed, &json!({"gemini_desktop":{"mode":"typo"}}), false).is_err());
+        assert!(patched(&mixed, &json!({"codex_desktop":{"mode":"follow"}}), false).is_err());
+        assert!(patched(&mixed, &json!({"claude_desktop":{"guide_after_use":"yes"}}), false).is_err());
     }
 
     #[test]

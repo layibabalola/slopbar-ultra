@@ -232,7 +232,7 @@ body.panel #accounts { flex: 1 1 auto; min-height: 0; overflow-y: auto; scrollba
 .monitor.armed { color: var(--bad); border-color: var(--bad); }
 .unknown-mark { position: absolute; right: -4px; top: -5px; font-size: 11px; font-weight: 700; }
 #panel-notice { padding: 10px 14px; font-size: 12px; line-height: 1.4; color: var(--text); }
-#desktop-drift.separate { color: var(--text); }
+#desktop-drift .separate { color: var(--text); }
 #desktop-drift {
   flex: none; padding: 8px 14px; color: var(--warn); font-size: 12px; line-height: 1.4;
   white-space: pre-line; overflow-wrap: anywhere; max-height: 130px; overflow-y: auto;

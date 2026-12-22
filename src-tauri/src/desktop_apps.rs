@@ -424,10 +424,16 @@ mod tests {
         let p = Provider::Gemini;
         let mut settings = crate::settings::Settings::default();
         assert!(!follow::enabled(&settings, p));
-        settings.follow_desktop = true;
+        use crate::settings::DesktopMode;
+        settings.desktop.claude_desktop.mode = DesktopMode::Follow;
+        settings.desktop.gemini_desktop.mode = DesktopMode::Separate;
+        assert!(follow::enabled(&settings, Provider::Claude));
+        assert!(!follow::enabled(&settings, p));
+        settings.desktop.gemini_desktop.mode = DesktopMode::Follow;
         assert!(follow::enabled(&settings, p));
         assert!(!follow::enabled(&settings, Provider::Codex));
-        settings.separate_accounts = true;
+        settings.desktop.gemini_desktop.mode = DesktopMode::Separate;
+        assert!(follow::enabled(&settings, Provider::Claude));
         assert!(!follow::enabled(&settings, p));
         let mut list = vec![account(p, "old", "a@example.invalid", &["Windows"]),
             account(p, "antigravity:b@example.invalid", "b@example.invalid", &[])];

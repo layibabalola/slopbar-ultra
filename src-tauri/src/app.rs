@@ -323,7 +323,7 @@ pub(crate) async fn health_report(app: &AppHandle) -> health::Report {
         notifications: health::Notifications { registered: seen.notifications_registered, app_enabled, system_enabled,
             any_wanted: n.usage || n.resets || n.switches || n.renewals || n.unexpected_use || n.multi_machine },
         auto_connect: settings.auto_connect_monitoring,
-        separate_accounts: settings.separate_accounts,
+        desktop: settings.desktop,
         vault_plaintext: accounts::plaintext_slots(),
         processes: tauri::async_runtime::spawn_blocking(crate::instance::processes).await.ok().flatten(),
         disk: tauri::async_runtime::spawn_blocking(disk_use).await.ok().flatten(),
@@ -634,8 +634,18 @@ async fn agent_switch(app: &AppHandle, provider: Provider, id: String) -> Result
     Ok(result)
 }
 
-/// Bumped by every guided desktop switch, so an older one stops watching.
-static DESKTOP_GUIDE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Cancel only the previous guide for the same provider.
+fn desktop_guide(provider: Provider) -> &'static std::sync::atomic::AtomicU64 {
+    use std::sync::atomic::AtomicU64;
+    static CLAUDE: AtomicU64 = AtomicU64::new(0);
+    static GEMINI: AtomicU64 = AtomicU64::new(0);
+    static CODEX: AtomicU64 = AtomicU64::new(0);
+    match provider {
+        Provider::Claude => &CLAUDE,
+        Provider::Gemini => &GEMINI,
+        Provider::Codex => &CODEX,
+    }
+}
 
 /// After a manual switch to `id`: moves this machine's desktop app onto it too, when the user
 /// turned that on, by the only supported means (see `desktop_apps`). Claude Desktop is opened for
@@ -644,12 +654,13 @@ static DESKTOP_GUIDE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU6
 async fn switch_desktop(app: &AppHandle, provider: Provider, id: &str) -> desktop_apps::DesktopSwitch {
     use desktop_apps::{DesktopSwitch, Signed};
     let settings = app.state::<AppState>().settings.lock().unwrap().clone();
-    if !settings.switch_desktop || settings.separate_accounts {
+    let guide = desktop_guide(provider);
+    let generation = guide.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    if !settings.desktop.guide(provider) {
         return DesktopSwitch::Off;
     }
-    // Whatever this switch does, an older guided one stops watching.
-    let generation = DESKTOP_GUIDE.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
     let apps = tauri::async_runtime::spawn_blocking(desktop_apps::read).await.unwrap_or_default();
+    if guide.load(std::sync::atomic::Ordering::SeqCst) != generation { return DesktopSwitch::Off; }
     let lang = crate::i18n::resolve(&settings.language);
     let name = account_label(app, provider, id).unwrap_or_else(|| crate::i18n::t(&lang, "unknownAccount", &[]));
     match apps.get(provider) {
@@ -671,7 +682,7 @@ async fn switch_desktop(app: &AppHandle, provider: Provider, id: &str) -> deskto
                 crate::i18n::t(&lang, "desktopGuideBody", &[("app", "Claude Desktop"), ("name", &name)]), None, None);
             let (watcher, done_name) = (app.clone(), name.clone());
             tauri::async_runtime::spawn(async move {
-                let cancelled = move || DESKTOP_GUIDE.load(std::sync::atomic::Ordering::SeqCst) != generation;
+                let cancelled = move || guide.load(std::sync::atomic::Ordering::SeqCst) != generation;
                 let signed = tauri::async_runtime::spawn_blocking(move || desktop_apps::wait_for_claude(&uuid, &cancelled))
                     .await.unwrap_or(false);
                 if signed {
@@ -714,7 +725,7 @@ async fn switch_desktop(app: &AppHandle, provider: Provider, id: &str) -> deskto
             );
             let (watcher, done_name) = (app.clone(), name.clone());
             tauri::async_runtime::spawn(async move {
-                let cancelled = move || DESKTOP_GUIDE.load(std::sync::atomic::Ordering::SeqCst) != generation;
+                let cancelled = move || guide.load(std::sync::atomic::Ordering::SeqCst) != generation;
                 let signed = tauri::async_runtime::spawn_blocking(move || desktop_apps::wait_for_gemini(&email, &cancelled))
                     .await
                     .unwrap_or(false);
@@ -4253,9 +4264,6 @@ async fn save_settings(app: AppHandle, settings: Settings) -> Result<(), String>
 /// which the caller runs with the lock let go: a refresh that has to wait for the refresh lock
 /// never keeps the next settings change waiting.
 fn store_settings(app: &AppHandle, held: tokio::sync::MutexGuard<'_, ()>, settings: Settings) -> Result<bool, String> {
-    if settings.separate_accounts && settings.follow_desktop {
-        return Err("separate_accounts and follow_desktop are mutually exclusive".into());
-    }
     // A changed shortcut is checked here too: the window saves whole settings.
     let (stored, stored_compact) = {
         let state = app.state::<AppState>();
@@ -4283,6 +4291,11 @@ fn store_settings(app: &AppHandle, held: tokio::sync::MutexGuard<'_, ()>, settin
     settings::save(&settings)?;
     diagnostics::set_crash_records(settings.crash_records);
     let previous = std::mem::replace(&mut *app.state::<AppState>().settings.lock().unwrap(), settings.clone());
+    for provider in Provider::ALL {
+        if previous.desktop.guide(provider) && !settings.desktop.guide(provider) {
+            desktop_guide(provider).fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
     apply_settings(app);
     if previous.switcher_hotkey != settings.switcher_hotkey || previous.compact_hotkey != settings.compact_hotkey {
         apply_hotkey(app);

@@ -7,7 +7,7 @@ use crate::settings::Settings;
 use std::time::Instant;
 
 pub fn enabled(s: &Settings, provider: Provider) -> bool {
-    s.follow_desktop && !s.separate_accounts && match provider {
+    s.desktop.mode(provider) == crate::settings::DesktopMode::Follow && match provider {
         Provider::Claude => s.providers.claude,
         Provider::Gemini => s.providers.gemini,
         Provider::Codex => false,

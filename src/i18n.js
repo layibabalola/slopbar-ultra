@@ -2,8 +2,15 @@
 // Missing languages and keys fall back to English.
 const MESSAGES = {
   en: {
-    separateAccounts: "Allow different desktop and CLI accounts", separateAccountsHint: "Show both accounts without a mismatch warning. This turns off automatic following and pauses desktop sign-in guidance.",
-    followDesktop: "Let the Windows CLI follow desktop account changes", followDesktopHint: "After you change accounts in Claude Desktop or Antigravity, switch Claude Code or Gemini CLI to the matching saved login. Missing or expired CLI logins still need a separate sign-in.",
+    desktopAccounts: "Desktop and CLI accounts",
+    desktop_warn: "Warn when different",
+    desktop_follow: "Follow desktop",
+    desktop_separate: "Keep separate",
+    desktop_warnHint: "Use switches the CLI. Guidance can open the desktop app for you to sign in.",
+    desktop_followHint: "A desktop account change selects its saved Windows CLI login. Use still switches the CLI directly.",
+    desktop_separateHint: "Show both accounts without warnings. Use changes only the CLI. Guidance is paused.",
+    codexReminder: "Remind me to restart Codex after Use",
+    codexReminderHint: "Restart Codex to pick up a shared CLI login. A separate ChatGPT sign-in stays unchanged.",
     signInRetryOpen: "Retry this sign-in", signInRetryOpenHint: "Opens a new page for this sign-in in the same window, and the run goes on. For a page that can't finish, such as \"This site can't be reached\".", signinPageRecover: "A page that can't finish, such as \"This site can't be reached\"? In SlopBar's Settings > Accounts, choose Retry this sign-in: its new page opens here, in the newest tab.", signin_port_refused: "Every page this sign-in got named a port that browsers block, so none could finish. Retry starts it again.", leftPortRefused: "browsers block the port its sign-in got",
     peerSigningIn: "Signing in on {machine}",
     signInWhereMachine: "in the browser on {machine}",
@@ -377,8 +384,15 @@ const MESSAGES = {
     signin_profile_storage: "The sign-in browser profile could not be created.",
   },
   pt: {
-    separateAccounts: "Permitir contas diferentes no desktop e na CLI", separateAccountsHint: "Mostra as duas contas sem aviso. Desativa a troca automática pela conta do desktop e pausa a orientação de login.",
-    followDesktop: "A CLI do Windows acompanha a conta do desktop", followDesktopHint: "Ao trocar de conta no Claude Desktop ou Antigravity, use o login salvo correspondente no Claude Code ou Gemini CLI. Se faltar ou expirar, entre também na CLI.",
+    desktopAccounts: "Contas do desktop e da CLI",
+    desktop_warn: "Avisar se forem diferentes",
+    desktop_follow: "Seguir o desktop",
+    desktop_separate: "Manter separadas",
+    desktop_warnHint: "Usar troca a CLI. A orientação pode abrir o app para entrar.",
+    desktop_followHint: "Ao mudar a conta no desktop, a CLI do Windows usa o login salvo. Usar ainda troca a CLI.",
+    desktop_separateHint: "Mostra as duas contas sem avisos. Usar troca só a CLI. Orientação pausada.",
+    codexReminder: "Lembrar de reiniciar o Codex após Usar",
+    codexReminderHint: "Reinicie o Codex para usar o login compartilhado da CLI. A sessão separada do ChatGPT não muda.",
     signInRetryOpen: "Tentar este login de novo", signInRetryOpenHint: "Abre uma nova página para este login na mesma janela, e a execução continua. Para uma página que não consegue terminar, como \"Não é possível acessar esse site\".", signinPageRecover: "Uma página que não consegue terminar, como \"Não é possível acessar esse site\"? No SlopBar, em Configurações > Contas, escolha Tentar este login de novo: a nova página abre aqui, na aba mais recente.", signin_port_refused: "Cada página deste login indicou uma porta que os navegadores bloqueiam, então nenhuma pôde terminar. Tentar de novo o reinicia.", leftPortRefused: "os navegadores bloqueiam a porta que o login recebeu",
     peerSigningIn: "Entrando em {machine}",
     signInWhereMachine: "no navegador de {machine}",
@@ -623,8 +637,15 @@ const MESSAGES = {
     signin_profile_storage: "Não foi possível criar o perfil do navegador para o login.",
   },
   es: {
-    separateAccounts: "Permitir cuentas distintas en el escritorio y la CLI", separateAccountsHint: "Muestra ambas cuentas sin avisos. Desactiva el seguimiento del escritorio y pausa la guía de inicio de sesión.",
-    followDesktop: "Sincronizar la CLI de Windows al cambiar de cuenta en el escritorio", followDesktopHint: "Al cambiar de cuenta en Claude Desktop o Antigravity, usa la sesión guardada en Claude Code o Gemini CLI. Si falta o ha caducado, inicia sesión en la CLI.",
+    desktopAccounts: "Cuentas de escritorio y CLI",
+    desktop_warn: "Avisar si difieren",
+    desktop_follow: "Seguir al escritorio",
+    desktop_separate: "Mantener separadas",
+    desktop_warnHint: "Usar cambia la CLI. La guía puede abrir la app para iniciar sesión.",
+    desktop_followHint: "Al cambiar la cuenta de escritorio se usa su sesión guardada en la CLI de Windows. Usar sigue cambiando la CLI.",
+    desktop_separateHint: "Muestra ambas cuentas sin avisos. Usar solo cambia la CLI. La guía se pausa.",
+    codexReminder: "Recordarme que reinicie Codex tras Usar",
+    codexReminderHint: "Reinicia Codex para usar la sesión compartida de la CLI. La sesión de ChatGPT sigue igual.",
     signInRetryOpen: "Reintentar este inicio de sesión", signInRetryOpenHint: "Abre una página nueva para este inicio de sesión en la misma ventana, y la ejecución continúa. Para una página que no puede terminar, como \"No se puede acceder a este sitio\".", signinPageRecover: "¿Una página que no puede terminar, como \"No se puede acceder a este sitio\"? En SlopBar, en Configuración > Cuentas, elige Reintentar este inicio de sesión: la página nueva se abre aquí, en la pestaña más reciente.", signin_port_refused: "Cada página de este inicio de sesión indicó un puerto que los navegadores bloquean, así que ninguna pudo terminar. Reintentar lo vuelve a empezar.", leftPortRefused: "los navegadores bloquean el puerto que recibió su inicio de sesión",
     peerSigningIn: "Iniciando sesión en {machine}",
     signInWhereMachine: "en el navegador de {machine}",
@@ -872,8 +893,15 @@ const MESSAGES = {
     signin_profile_storage: "No se pudo crear el perfil del navegador para el inicio de sesión.",
   },
   fr: {
-    separateAccounts: "Autoriser des comptes différents sur ordinateur et dans la CLI", separateAccountsHint: "Afficher les deux comptes sans avertissement. Désactive le suivi du compte et suspend l’aide à la connexion.",
-    followDesktop: "Suivre les changements de compte sur ordinateur dans la CLI Windows", followDesktopHint: "Après un changement dans Claude Desktop ou Antigravity, utiliser le compte enregistré dans Claude Code ou Gemini CLI. Une connexion CLI absente ou expirée doit être renouvelée.",
+    desktopAccounts: "Comptes sur ordinateur et CLI",
+    desktop_warn: "Avertir en cas d’écart",
+    desktop_follow: "Suivre l’application",
+    desktop_separate: "Garder séparés",
+    desktop_warnHint: "Utiliser change le compte CLI. Le guide peut ouvrir l’application pour vous connecter.",
+    desktop_followHint: "Changer de compte dans l’application sélectionne sa connexion CLI Windows enregistrée. Utiliser agit sur la CLI.",
+    desktop_separateHint: "Afficher les deux comptes sans alerte. Utiliser agit uniquement sur la CLI. Guide suspendu.",
+    codexReminder: "Rappeler de redémarrer Codex après Utiliser",
+    codexReminderHint: "Redémarrez Codex pour appliquer la connexion CLI partagée. La session ChatGPT distincte reste inchangée.",
     signInRetryOpen: "Réessayer cette connexion", signInRetryOpenHint: "Ouvre une nouvelle page pour cette connexion dans la même fenêtre, et l’exécution continue. Pour une page qui ne peut pas aboutir, comme « Ce site est inaccessible ».", signinPageRecover: "Une page qui ne peut pas aboutir, comme « Ce site est inaccessible » ? Dans SlopBar, ouvrez Paramètres > Comptes et choisissez Réessayer cette connexion : la nouvelle page s’ouvre ici, dans le dernier onglet.", signin_port_refused: "Chaque page de cette connexion indiquait un port que les navigateurs bloquent, donc aucune n’a pu aboutir. Réessayer la relance.", leftPortRefused: "les navigateurs bloquent le port obtenu par sa connexion",
     peerSigningIn: "Connexion sur {machine}",
     signInWhereMachine: "dans le navigateur de {machine}",
@@ -1118,8 +1146,15 @@ const MESSAGES = {
     signin_profile_storage: "Le profil de navigateur pour la connexion n’a pas pu être créé.",
   },
   de: {
-    separateAccounts: "Unterschiedliche Konten in Desktop-App und CLI erlauben", separateAccountsHint: "Beide Konten ohne Warnung anzeigen. Deaktiviert die Übernahme des Desktop-Kontos und pausiert die Anmeldehilfe.",
-    followDesktop: "Windows-CLI folgt dem Kontowechsel in der Desktop-App", followDesktopHint: "Nach einem Wechsel in Claude Desktop oder Antigravity die passende Anmeldung in Claude Code oder Gemini CLI verwenden. Fehlt sie oder ist sie abgelaufen, bitte in der CLI anmelden.",
+    desktopAccounts: "Desktop- und CLI-Konten",
+    desktop_warn: "Bei Abweichung warnen",
+    desktop_follow: "Desktop folgen",
+    desktop_separate: "Getrennt halten",
+    desktop_warnHint: "Verwenden wechselt das CLI-Konto. Die Anmeldehilfe kann die App öffnen.",
+    desktop_followHint: "Die Windows-CLI übernimmt die gespeicherte Anmeldung bei einem Kontowechsel in der App. Verwenden wechselt die CLI direkt.",
+    desktop_separateHint: "Beide Konten ohne Warnung anzeigen. Verwenden wechselt nur die CLI. Die Anmeldehilfe pausiert.",
+    codexReminder: "Nach Verwenden an den Codex-Neustart erinnern",
+    codexReminderHint: "Codex neu starten, um die gemeinsame CLI-Anmeldung zu übernehmen. Die separate ChatGPT-Sitzung bleibt unverändert.",
     signInRetryOpen: "Diese Anmeldung wiederholen", signInRetryOpenHint: "Öffnet im selben Fenster eine neue Seite für diese Anmeldung, und der Durchlauf geht weiter. Für eine Seite, die nicht fertig werden kann, etwa „Die Website ist nicht erreichbar“.", signinPageRecover: "Eine Seite, die nicht fertig wird, etwa „Die Website ist nicht erreichbar“? Wähle in SlopBar unter Einstellungen > Konten „Diese Anmeldung wiederholen“: Die neue Seite öffnet sich hier im neuesten Tab.", signin_port_refused: "Jede Seite dieser Anmeldung nannte einen Port, den Browser sperren, daher konnte keine fertig werden. Wiederholen startet sie neu.", leftPortRefused: "Browser sperren den Port, den die Anmeldung bekam",
     peerSigningIn: "Anmeldung auf {machine}",
     signInWhereMachine: "im Browser auf {machine}",
@@ -1365,8 +1400,15 @@ const MESSAGES = {
     signin_profile_storage: "Das Browserprofil für die Anmeldung konnte nicht erstellt werden.",
   },
   it: {
-    separateAccounts: "Consenti account diversi sul desktop e nella CLI", separateAccountsHint: "Mostra entrambi gli account senza avvisi. Disattiva la sincronizzazione con il desktop e sospende la guida all’accesso.",
-    followDesktop: "La CLI di Windows segue i cambi di account sul desktop", followDesktopHint: "Quando cambi account in Claude Desktop o Antigravity, usa il relativo accesso salvato in Claude Code o Gemini CLI. Se manca o è scaduto, accedi anche nella CLI.",
+    desktopAccounts: "Account desktop e CLI",
+    desktop_warn: "Avvisa se diversi",
+    desktop_follow: "Segui il desktop",
+    desktop_separate: "Mantieni separati",
+    desktop_warnHint: "Usa cambia l’account CLI. La guida può aprire l’app per accedere.",
+    desktop_followHint: "Quando cambi account sul desktop, la CLI di Windows usa l’accesso salvato. Usa cambia direttamente la CLI.",
+    desktop_separateHint: "Mostra entrambi gli account senza avvisi. Usa cambia solo la CLI. Guida sospesa.",
+    codexReminder: "Ricordami di riavviare Codex dopo Usa",
+    codexReminderHint: "Riavvia Codex per usare l’accesso condiviso della CLI. La sessione separata di ChatGPT resta invariata.",
     signInRetryOpen: "Riprova questo accesso", signInRetryOpenHint: "Apre una nuova pagina per questo accesso nella stessa finestra, e l’esecuzione continua. Per una pagina che non riesce a finire, come \"Impossibile raggiungere il sito\".", signinPageRecover: "Una pagina che non riesce a finire, come \"Impossibile raggiungere il sito\"? In SlopBar, apri Impostazioni > Account e scegli Riprova questo accesso: la nuova pagina si apre qui, nella scheda più recente.", signin_port_refused: "Ogni pagina di questo accesso indicava una porta che i browser bloccano, quindi nessuna ha potuto finire. Riprova riavvia questo accesso.", leftPortRefused: "i browser bloccano la porta ricevuta dal suo accesso",
     peerSigningIn: "Accesso su {machine}",
     signInWhereMachine: "nel browser di {machine}",
@@ -1611,8 +1653,15 @@ const MESSAGES = {
     signin_profile_storage: "Impossibile creare il profilo del browser per l'accesso.",
   },
   ja: {
-    separateAccounts: "デスクトップと CLI で別々のアカウントを許可", separateAccountsHint: "両方のアカウントを警告なしで表示します。デスクトップへの自動追従をオフにし、ログイン案内を一時停止します。",
-    followDesktop: "デスクトップのアカウント変更を Windows CLI に反映", followDesktopHint: "Claude Desktop または Antigravity でアカウントを切り替えると、Claude Code または Gemini CLI で保存済みのログインを選びます。未保存または期限切れの場合は CLI でログインしてください。",
+    desktopAccounts: "デスクトップと CLI のアカウント",
+    desktop_warn: "異なる場合に警告",
+    desktop_follow: "デスクトップに合わせる",
+    desktop_separate: "別々に使用",
+    desktop_warnHint: "「使用」は CLI を切り替えます。案内を有効にするとログイン用にアプリを開けます。",
+    desktop_followHint: "デスクトップでアカウントを変更すると、Windows CLI で保存済みのログインを選択します。「使用」は CLI を直接切り替えます。",
+    desktop_separateHint: "両方のアカウントを警告なしで表示し、「使用」は CLI のみを切り替えます。案内は停止します。",
+    codexReminder: "「使用」後に Codex の再起動を通知",
+    codexReminderHint: "共有 CLI ログインを反映するには Codex を再起動してください。別の ChatGPT セッションは変わりません。",
     signInRetryOpen: "このサインインを再試行", signInRetryOpenHint: "このサインインの新しいページを同じウィンドウで開き、実行はそのまま続きます。「このサイトにアクセスできません」のように完了できないページに使います。", signinPageRecover: "「このサイトにアクセスできません」のようにページが完了できないときは、SlopBar の 設定 > アカウント で「このサインインを再試行」を選んでください。新しいページがここの一番新しいタブに開きます。", signin_port_refused: "このサインインのページはどれもブラウザーがブロックするポートを指定していたため、完了できませんでした。再試行するとやり直します。", leftPortRefused: "サインインに割り当てられたポートをブラウザーがブロックします",
     peerSigningIn: "{machine} でサインイン中",
     signInWhereMachine: "{machine} のブラウザーで",
@@ -1855,8 +1904,15 @@ const MESSAGES = {
     signin_profile_storage: "サインイン用のブラウザー プロファイルを作成できませんでした。",
   },
   zh: {
-    separateAccounts: "允许桌面应用与 CLI 使用不同账号", separateAccountsHint: "显示两个账号而不发出警告，关闭自动跟随，并暂停桌面登录引导。",
-    followDesktop: "Windows CLI 跟随桌面应用切换账号", followDesktopHint: "在 Claude Desktop 或 Antigravity 切换账号后，Claude Code 或 Gemini CLI 会使用对应的已保存登录。未保存或已过期时仍需单独登录 CLI。",
+    desktopAccounts: "桌面应用与 CLI 账号",
+    desktop_warn: "不一致时提醒",
+    desktop_follow: "跟随桌面应用",
+    desktop_separate: "独立使用",
+    desktop_warnHint: "“使用”切换 CLI 账号。开启引导可打开桌面应用供你登录。",
+    desktop_followHint: "切换桌面账号时，Windows CLI 会使用对应的已保存登录。“使用”仍可直接切换 CLI。",
+    desktop_separateHint: "显示两个账号但不警告。“使用”仅切换 CLI。暂停登录引导。",
+    codexReminder: "点击使用后提醒我重启 Codex",
+    codexReminderHint: "重启 Codex 以应用共享的 CLI 登录。独立的 ChatGPT 会话不受影响。",
     signInRetryOpen: "重试此登录", signInRetryOpenHint: "在同一窗口中为此登录打开新页面，运行会继续进行。用于无法完成的页面，例如“无法访问此网站”。", signinPageRecover: "页面无法完成，例如“无法访问此网站”？在 SlopBar 的 设置 > 账户 中选择“重试此登录”：新页面会在这里最新的标签页中打开。", signin_port_refused: "此登录的每个页面都指定了浏览器会阻止的端口，因此都无法完成。重试会重新开始。", leftPortRefused: "浏览器会阻止其登录获得的端口",
     peerSigningIn: "正在 {machine} 上登录",
     signInWhereMachine: "在 {machine} 的浏览器中",
@@ -2097,8 +2153,15 @@ const MESSAGES = {
     signin_profile_storage: "无法创建用于登录的浏览器配置文件。",
   },
   ko: {
-    separateAccounts: "데스크톱과 CLI에서 서로 다른 계정 허용", separateAccountsHint: "경고 없이 두 계정을 표시합니다. 데스크톱 계정 자동 반영을 끄고 로그인 안내를 일시 중지합니다.",
-    followDesktop: "데스크톱 계정 변경을 Windows CLI에 반영", followDesktopHint: "Claude Desktop 또는 Antigravity에서 계정을 바꾸면 Claude Code 또는 Gemini CLI에서 해당 계정의 저장된 로그인을 사용합니다. 로그인이 없거나 만료되면 CLI에서 로그인하세요.",
+    desktopAccounts: "데스크톱 및 CLI 계정",
+    desktop_warn: "다르면 경고",
+    desktop_follow: "데스크톱 따라가기",
+    desktop_separate: "별도로 유지",
+    desktop_warnHint: "사용을 누르면 CLI가 전환됩니다. 로그인 안내를 켜면 데스크톱 앱을 열 수 있습니다.",
+    desktop_followHint: "데스크톱 계정이 바뀌면 Windows CLI에서 저장된 로그인을 선택합니다. 사용을 눌러 CLI를 직접 전환할 수 있습니다.",
+    desktop_separateHint: "두 계정을 경고 없이 표시합니다. 사용은 CLI만 전환하고 안내는 일시 중지됩니다.",
+    codexReminder: "사용 후 Codex 재시작 알림",
+    codexReminderHint: "공유 CLI 로그인을 적용하려면 Codex를 재시작하세요. 별도의 ChatGPT 세션은 유지됩니다.",
     signInRetryOpen: "이 로그인 다시 시도", signInRetryOpenHint: "같은 창에서 이 로그인의 새 페이지를 열고, 실행은 계속됩니다. \"사이트에 연결할 수 없음\"처럼 끝낼 수 없는 페이지에 사용하세요.", signinPageRecover: "\"사이트에 연결할 수 없음\"처럼 페이지를 끝낼 수 없나요? SlopBar의 설정 > 계정에서 \"이 로그인 다시 시도\"를 선택하세요. 새 페이지가 여기 가장 최근 탭에서 열립니다.", signin_port_refused: "이 로그인의 모든 페이지가 브라우저가 차단하는 포트를 지정해서 끝낼 수 없었습니다. 다시 시도하면 다시 시작합니다.", leftPortRefused: "로그인에 할당된 포트를 브라우저가 차단함",
     peerSigningIn: "{machine}에서 로그인 중",
     signInWhereMachine: "{machine}의 브라우저에서",
@@ -2339,8 +2402,15 @@ const MESSAGES = {
     signin_profile_storage: "로그인용 브라우저 프로필을 만들 수 없습니다.",
   },
   ru: {
-    separateAccounts: "Разрешить разные аккаунты в приложении и CLI", separateAccountsHint: "Показывать оба аккаунта без предупреждения. Отключает смену аккаунта вслед за приложением и приостанавливает подсказки для входа.",
-    followDesktop: "Менять аккаунт CLI Windows вслед за приложением", followDesktopHint: "При смене аккаунта в Claude Desktop или Antigravity использовать соответствующий сохранённый вход в Claude Code или Gemini CLI. Если его нет или он истёк, войдите в CLI отдельно.",
+    desktopAccounts: "Аккаунты приложения и CLI",
+    desktop_warn: "Предупреждать о различиях",
+    desktop_follow: "Следовать за приложением",
+    desktop_separate: "Использовать отдельно",
+    desktop_warnHint: "Кнопка меняет аккаунт CLI. Подсказка может открыть приложение для входа.",
+    desktop_followHint: "При смене аккаунта в приложении CLI Windows выбирает сохранённый вход. Кнопка меняет CLI напрямую.",
+    desktop_separateHint: "Оба аккаунта видны без предупреждений. Кнопка меняет только CLI. Подсказки приостановлены.",
+    codexReminder: "Напомнить о перезапуске Codex после смены",
+    codexReminderHint: "Перезапустите Codex, чтобы применить общий вход CLI. Отдельный сеанс ChatGPT останется прежним.",
     signInRetryOpen: "Повторить этот вход", signInRetryOpenHint: "Открывает новую страницу для этого входа в том же окне, и запуск продолжается. Для страницы, которая не может завершиться, например «Не удается получить доступ к сайту».", signinPageRecover: "Страница, которая не может завершиться, например «Не удается получить доступ к сайту»? В SlopBar откройте Настройки > Аккаунты и выберите «Повторить этот вход»: новая страница откроется здесь, в самой новой вкладке.", signin_port_refused: "Каждая страница этого входа указывала порт, который браузеры блокируют, поэтому ни одна не смогла завершиться. «Повторить» начнёт вход заново.", leftPortRefused: "браузеры блокируют порт, выданный для входа",
     peerSigningIn: "Вход на {machine}",
     signInWhereMachine: "в браузере на {machine}",
@@ -2645,9 +2715,12 @@ export function setThisMachine(name) {
 /** Whether in-use sharing is on. This computer is named only then: without other machines there is
  * nothing to tell it apart from, and its name would only travel in screenshots. */
 let sharing = false;
-let separateAccounts = false;
+const separateProviders = new Set();
 export function setSharing(settings) {
-  separateAccounts = !!settings?.separate_accounts;
+  separateProviders.clear();
+  for (const p of ["claude", "gemini"]) {
+    if (settings?.[p + "_desktop"]?.mode === "separate") separateProviders.add(p);
+  }
   sharing = Boolean(settings?.presence_folder || settings?.presence_remote);
 }
 const me = () => (sharing ? thisMachine : "");
@@ -2768,7 +2841,7 @@ export function overlapText(a) {
 export function seatsText(a) {
   const d = a.seats;
   if (!d) return { chip: "", line: "" };
-  return { chip: separateAccounts ? "" : t("seatsChip"), line: t("seatsDrift", { cli: d.cli ?? "-", desktop: d.desktop ?? t("seatsUnknown") }) };
+  return { chip: separateProviders.has(a.provider) ? "" : t("seatsChip"), line: t("seatsDrift", { cli: d.cli ?? "-", desktop: d.desktop ?? t("seatsUnknown") }) };
 }
 
 /** Short localized date, e.g. "Oct 22". */

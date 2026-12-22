@@ -210,6 +210,10 @@ input[type="range"]:active::-webkit-slider-thumb { background: radial-gradient(c
 .range output { width: 40px; text-align: right; font-variant-numeric: tabular-nums; }
 
 .with-mark { display: flex; align-items: center; gap: 16px; }
+.desktop-rule .row:first-child { flex-wrap: wrap; }
+.desktop-rule select { min-width: 174px; max-width: 100%; }
+.desktop-rule .select { max-width: 100%; }
+.desktop-rule + .group { margin-top: 12px; }
 /* Provider logos, white on each brand's color, like app icons in the Settings app. */
 .logo { flex: none; display: grid; place-items: center; width: 24px; height: 24px; border-radius: 4px; color: #fff; }
 .logo svg { fill: currentColor; }

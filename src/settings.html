@@ -270,17 +270,32 @@
           <div class="title"><label for="auto-monitoring-new" data-i18n="autoMonitoringNew"></label><small data-i18n="autoMonitoringNewHint"></small></div>
           <input type="checkbox" class="switch" id="auto-monitoring-new" />
         </div>
+      </div>
+      <h2 data-i18n="desktopAccounts"></h2>
+      <div class="group desktop-rule" role="group" aria-labelledby="desktop-claude-name">
         <div class="row">
-          <div class="title"><label for="switch-desktop" data-i18n="switchDesktop"></label><small data-i18n="switchDesktopHint"></small></div>
-          <input type="checkbox" class="switch" id="switch-desktop" />
+          <label class="with-mark" for="desktop-claude" id="desktop-claude-name"><span class="logo claude" data-mark="claude"></span>Claude Code · Claude Desktop</label>
+          <div class="select"><select id="desktop-claude" aria-describedby="desktop-claude-hint"></select></div>
         </div>
         <div class="row">
-          <div class="title"><label for="follow-desktop" data-i18n="followDesktop"></label><small data-i18n="followDesktopHint"></small></div>
-          <input type="checkbox" class="switch" id="follow-desktop" />
+          <div class="title"><label for="guide-claude" data-i18n="switchDesktop"></label><small id="desktop-claude-hint"></small></div>
+          <input type="checkbox" class="switch" id="guide-claude" />
+        </div>
+      </div>
+      <div class="group desktop-rule" role="group" aria-labelledby="desktop-gemini-name">
+        <div class="row">
+          <label class="with-mark" for="desktop-gemini" id="desktop-gemini-name"><span class="logo gemini" data-mark="gemini"></span>Gemini CLI · Antigravity</label>
+          <div class="select"><select id="desktop-gemini" aria-describedby="desktop-gemini-hint"></select></div>
         </div>
         <div class="row">
-          <div class="title"><label for="separate-accounts" data-i18n="separateAccounts"></label><small data-i18n="separateAccountsHint"></small></div>
-          <input type="checkbox" class="switch" id="separate-accounts" />
+          <div class="title"><label for="guide-gemini" data-i18n="switchDesktop"></label><small id="desktop-gemini-hint"></small></div>
+          <input type="checkbox" class="switch" id="guide-gemini" />
+        </div>
+      </div>
+      <div class="group">
+        <div class="row">
+          <div class="title"><label for="codex-restart" data-i18n="codexReminder"></label><small data-i18n="codexReminderHint"></small></div>
+          <input type="checkbox" class="switch" id="codex-restart" />
         </div>
       </div>
       <h2 data-i18n="sProviders"></h2>

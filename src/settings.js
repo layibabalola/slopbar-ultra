@@ -224,7 +224,7 @@ function renderAccounts() {
         </div>
         <div data-key="status-${p}" role="status">
           ${useNotices.get(p) ? `<p id="use-notice-${p}" class="hint notice">${esc(useNotices.get(p))}</p>` : ""}
-        ${drift ? `<p class="hint notice ${settings.separate_accounts ? "separate" : "drift"}">${esc(drift)}</p>` : ""}
+          ${drift ? `<p class="hint notice ${settings[p + "_desktop"]?.mode === "separate" ? "separate" : "drift"}">${esc(drift)}</p>` : ""}
         </div>
         <div class="group">
           ${list.length ? list.map((a) => accountRow(p, a)).join("") : `<div class="empty">${t("noAccounts")}</div>`}
@@ -1003,10 +1003,18 @@ async function render() {
   $("crash-records").checked = settings.crash_records;
   $("auto-monitoring").checked = settings.auto_connect_monitoring;
   $("auto-monitoring-new").checked = settings.auto_connect_new_accounts;
-  $("switch-desktop").checked = settings.switch_desktop && !settings.separate_accounts;
-  $("switch-desktop").disabled = !!settings.separate_accounts;
-  $("follow-desktop").checked = settings.follow_desktop && !settings.separate_accounts;
-  $("separate-accounts").checked = !!settings.separate_accounts;
+  for (const p of ["claude", "gemini"]) {
+    const rule = settings[p + "_desktop"] ?? {};
+    const mode = rule.mode ?? "warn";
+    const selector = $("desktop-" + p);
+    selector.replaceChildren(...["warn", "follow", "separate"].map(key => new Option(t("desktop_" + key), key)));
+    selector.value = mode;
+    const guide = $("guide-" + p);
+    guide.disabled = mode === "separate";
+    guide.checked = !guide.disabled && !!rule.guide_after_use;
+    $("desktop-" + p + "-hint").textContent = t("desktop_" + mode + "Hint");
+  }
+  $("codex-restart").checked = !!settings.codex_restart_reminder;
   $("sharing-open-browser").checked = settings.sharing_open_browser;
   $("compact-flyout").checked = settings.compact_flyout;
   $("compact-flyout-hint").textContent = snapshot.accounts.length > COMPACT_SUGGEST_ABOVE && !settings.compact_flyout
@@ -1060,13 +1068,13 @@ $("export-diagnostics").addEventListener("click", async () => {
 $("crash-records").addEventListener("change", (e) => update({ crash_records: e.target.checked }));
 $("auto-monitoring").addEventListener("change", (e) => update({ auto_connect_monitoring: e.target.checked }));
 $("auto-monitoring-new").addEventListener("change", (e) => update({ auto_connect_new_accounts: e.target.checked }));
-$("switch-desktop").addEventListener("change", (e) => update({ switch_desktop: e.target.checked }));
-$("follow-desktop").addEventListener("change", (e) => update({
-  follow_desktop: e.target.checked, ...(e.target.checked && { separate_accounts: false }),
-}));
-$("separate-accounts").addEventListener("change", (e) => update({
-  separate_accounts: e.target.checked, ...(e.target.checked && { follow_desktop: false }),
-}));
+for (const p of ["claude", "gemini"]) {
+  const key = p + "_desktop";
+  const change = patch => update({ [key]: { ...settings[key], ...patch } });
+  $("desktop-" + p).addEventListener("change", e => change({ mode: e.target.value }));
+  $("guide-" + p).addEventListener("change", e => change({ guide_after_use: e.target.checked }));
+}
+$("codex-restart").addEventListener("change", e => update({ codex_restart_reminder: e.target.checked }));
 $("sharing-open-browser").addEventListener("change", (e) => update({ sharing_open_browser: e.target.checked }));
 $("wsl-accounts").addEventListener("change", (e) => update({ wsl_accounts: e.target.value }));
 $("signin-window").addEventListener("change", (e) => update({ signin_window: e.target.value }));
