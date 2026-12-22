@@ -87,7 +87,10 @@ pub async fn noted(call: impl Future<Output = Result<serde_json::Value, String>>
 /// Whether a switch to `id` held, as the refresh after it shows (`switched_to_requested`): the
 /// provider's account in use is that one. None when that refresh gave up waiting, so nothing shows.
 pub fn switch_held(refreshed: Option<&Snapshot>, provider: Provider, id: &str) -> Option<bool> {
-    refreshed.map(|snapshot| snapshot.accounts.iter().find(|a| a.provider == provider && a.active).map(|a| a.id.as_str()) == Some(id))
+    refreshed.map(|snapshot| {
+        let mut active = snapshot.accounts.iter().filter(|a| a.provider == provider && a.active);
+        active.next().is_some_and(|a| a.id == id) && active.next().is_none()
+    })
 }
 
 /// One refresh waiting for the lock, however many ask (`app::refresh_soon`): the first ask starts a
@@ -290,6 +293,8 @@ mod tests {
         assert_eq!(switch_held(Some(&held), Provider::Claude, "x"), Some(false), "another provider's account");
         assert_eq!(switch_held(Some(&snapshot(vec![])), Provider::Claude, "b"), Some(false), "no account in use");
         assert_eq!(switch_held(None, Provider::Claude, "b"), None, "the refresh gave up: unknown, not false");
+        let split = snapshot(vec![account(Provider::Claude, "b", true), account(Provider::Claude, "a", true)]);
+        assert_eq!(switch_held(Some(&split), Provider::Claude, "b"), Some(false), "one source still on a different account");
     }
 
     #[test]

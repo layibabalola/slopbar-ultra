@@ -50,9 +50,14 @@ async function setup(page, label) {
       core: { invoke: async (command, args) => {
         window.testCalls.push({ command, args });
         if (command === 'get_usage' || command === 'refresh') return data;
+        if (command === 'switch_account') return new Promise(resolve => { window.finishUse = resolve; });
+        if (command === 'peer_sign_ins') return [];
+        if (command === 'bulk_status') return { to_connect: [], lapsed: { remove: [], in_use: [] }, connecting: null, sign_in: [], signin_profiles: 0, other_computers: 0 };
+        if (command === 'list_project_pins') return { pins: [], launcher: null };
         if (command === 'disconnect_monitoring') return { snapshot: data, revoked: true };
         if (command === 'export_diagnostics') { if (window.testExportFail) throw new Error('PRIVATE-export-error'); return 'C:\\test\\SlopBar-Diagnostics.json'; }
         if (command === 'get_settings') return { providers: { claude: true, codex: true, gemini: true }, language: 'en', aliases: {}, refresh_minutes: 5, launch_at_login: false, auto_update: true,
+          phone: { enabled: false, url: null, include_names: false, kinds: {} },
           notifications: { usage: true, resets: true, switches: true }, balancer: { claude: { auto: false, threshold: 90 }, codex: { auto: false, threshold: 90 }, gemini: { auto: false, threshold: 90 } } };
         if (command === 'system_locale') return 'en-US';
         if (command === 'taskbar_theme') return 'dark';
@@ -175,6 +180,8 @@ async function setup(page, label) {
     assert.match(await settings.locator('#add-hint').innerText(), /Finish the monitoring sign-in/);
     const called = await settings.evaluate(() => window.testCalls.filter(c => c.command === 'connect_monitoring' || c.command === 'switch_account'));
     assert.deepEqual(called, [{ command: 'connect_monitoring', args: { provider: 'claude', id: 'inactive:org' } }]);
+    // Playwright dismisses confirmation dialogs by default. Accept only this synthetic disconnect.
+    settings.once('dialog', dialog => dialog.accept());
     await settings.locator('[data-key="claude:connected:org"] [data-disconnect]').click();
     assert.match(await settings.locator('#add-hint').innerText(), /session revoked/);
     assert.deepEqual(await settings.evaluate(() => window.testCalls.filter(c => c.command === 'disconnect_monitoring')), [{ command: 'disconnect_monitoring', args: { provider: 'claude', id: 'connected:org' } }]);
@@ -190,6 +197,7 @@ async function setup(page, label) {
       for (let i = 0; i < 25; i++) window.dispatchEvent(new ErrorEvent('error', { message: 'PRIVATE-message', filename: 'https://PRIVATE-url/token', error: new TypeError('PRIVATE-secret'), lineno: 42, colno: 3 }));
     });
     const frontend = await settings.evaluate(() => window.testCalls.filter(c => c.command === 'record_frontend_error'));
+    assert.deepEqual(errors, [], 'settings startup and interaction errors');
     assert.equal(frontend.length, 20);
     assert.deepEqual(frontend[0].args, { surface: 'settings', kind: 'type_error', line: 42, column: 3 });
     assert.doesNotMatch(JSON.stringify(frontend), /PRIVATE/);
@@ -203,6 +211,7 @@ async function setup(page, label) {
     await setup(panel, 'panel');
     await panel.goto(base + '/index.html');
     await panel.locator('button.monitor').first().waitFor();
+    await panel.evaluate(() => window.testEmit('panel-visible', true));
     assert.match(await panel.locator('[data-key="codex:reconnect:org"] .reset-grant').innerText(), /type unknown[\s\S]*usable now/);
     const inactive = panel.locator('[data-key="claude:inactive:org"]');
     assert.match(await inactive.innerText(), /Last confirmed 2h ago/);
@@ -217,6 +226,8 @@ async function setup(page, label) {
     assert.equal(await panelIdle.locator('.win .reset').count(), 2);
     await panel.evaluate(s => window.testEmit('usage-updated', s), data);
     await runResetScheduleMatrix(settings, panel, data);
+    // The real panel ignores clicks for one second after the rows move.
+    await panel.waitForTimeout(1050);
     await inactive.locator('button.monitor').click();
     assert.equal(await panel.locator('#panel-notice').isVisible(), true);
     await panel.evaluate(() => window.testEmit('monitoring-login', { error: 'monitor_wrong_account' }));
@@ -266,6 +277,30 @@ async function setup(page, label) {
     assert.match(await settings.locator('[data-key="codex:idle:org"] .window-reset').innerText(), /^Weekly: 0% used · Not started/);
     assert.match(await settings.locator('[data-key="codex:used:org"] .window-reset').innerText(), /^Weekly: 75% used · Resets in 5d/);
     for (const page of [panel, settings]) await page.evaluate(s => window.testEmit('usage-updated', s), data);
+
+    // Use must leave the previous CLI selection visible until readback and show drift on both surfaces.
+    const drift = structuredClone(data);
+    for (const a of drift.accounts.slice(0, 2)) {
+      a.seats = { app: 'Claude Desktop', cli: 'new@example.invalid', desktop: 'old@example.invalid' };
+      a.active = a.id === 'inactive:org';
+      a.desktop = !a.active;
+      a.sources = a.active ? ['Windows'] : [];
+    }
+    for (const page of [settings, panel]) {
+      if (page === panel) await panel.waitForTimeout(1050);
+      const target = page.locator('[data-key="claude:inactive:org"] button.use');
+      await target.click();
+      await page.waitForFunction(() => !!window.finishUse);
+      assert.equal(await target.count(), 1, 'still awaiting confirmation');
+      await page.evaluate(s => window.finishUse({ ...s, switched_to_requested: true }), drift);
+      const banner = page.locator(page === settings ? '.notice.drift' : '#desktop-drift');
+      await banner.waitFor();
+      assert.equal(await banner.count(), 1);
+      assert.match(await banner.innerText(), /CLI: new@example.invalid · Desktop: old@example.invalid/);
+      assert.equal(await target.count(), 0);
+      await page.evaluate(s => window.testEmit('usage-updated', s), data);
+      await banner.waitFor({ state: 'hidden' });
+    }
 
     // Every supported language supplies the monitoring controls and error strings.
     const translations = await panel.evaluate(async () => {

@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 // i18n.js sets the page language on load.
 globalThis.document ??= { documentElement: {} };
 const { t, setLanguage, shortDate, shortDay, setThisMachine, setSharing, windowResetText, placesText, compactPlaces, overlapText, shownReading, duration, currentWindows, coveredMonitoring, resetSince, resetText, groupResets } = await import("../src/i18n.js");
-const { accountTip, accountTipLines, adviceText, cliSignInText } = await import("../src/accounttext.js");
+const { accountTip, accountTipLines, adviceText, cliSignInText, driftLines, switchFeedback } = await import("../src/accounttext.js");
 const { sparkline, sparklineText } = await import("../src/sparkline.js");
 setLanguage("en");
 setThisMachine("DESK-1");
@@ -18,6 +18,38 @@ const test = (name, fn) => {
 };
 
 const HOUR = 3600000;
+
+test("Use distinguishes a failed, pending, expired and confirmed CLI selection", () => {
+  const row = { provider: "claude", id: "a", active: true };
+  const feedback = (held, extra) => switchFeedback({ accounts: [row], switched_to_requested: held, ...extra }, "claude", "a");
+  assert.equal(feedback(false), t("switch_not_held"));
+  assert.equal(feedback(null), t("switch_unverified"));
+  assert.equal(feedback(true, { cli_signin_ended_at: "2020-01-01" }), t("cliSignInEnded"));
+  assert.equal(feedback(true), "");
+  row.active = false;
+  assert.equal(feedback(true), t("switch_unverified"));
+});
+
+test("one visible mismatch per provider names the CLI and desktop separately", () => {
+  const seats = { app: "Claude Desktop", cli: "alpha", desktop: "beta" };
+  const row = { provider: "claude", id: "a", active: true, seats };
+  const accounts = [row, { ...row, id: "b", active: false, desktop: true }];
+  assert.equal(driftLines(accounts), "Claude Desktop · Desktop app differs\nCLI: alpha · Desktop: beta");
+  assert.equal(switchFeedback({ accounts, switched_to_requested: true }, "claude", "a"), "CLI: alpha · Desktop: beta");
+  seats.desktop = null;
+  assert.ok(driftLines(accounts).includes(t("seatsUnknown")));
+  assert.equal(driftLines([{ ...row, seats: null }]), "");
+});
+
+test("a shared Codex login needs a restart and the Gemini prompt names Antigravity", () => {
+  const feedback = (provider, status) => switchFeedback({
+    accounts: [{ provider, id: "a", active: true, alias: "demo" }],
+    desktop: { status }, switched_to_requested: true,
+  }, provider, "a");
+  assert.match(feedback("codex", "shared"), /Restart the Codex app.*demo/);
+  assert.match(feedback("gemini", "guided"), /Antigravity.*demo/);
+  assert.match(feedback("claude", "guided"), /Claude Desktop.*demo/);
+});
 const now = Date.now();
 const iso = (ms) => new Date(ms).toISOString();
 

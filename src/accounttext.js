@@ -5,6 +5,33 @@ import { t, duration, shortDate, shortDay, dayTime, windowLabel, windowResetText
   placesText, overlapText, seatsText, accountErrorText, creditsText, groupResets, resetText, shownReading } from "./i18n.js";
 import { sparklineText } from "./sparkline.js";
 
+// Both affected rows carry the same mismatch. Show it once, even in compact mode.
+export function driftLines(accounts) {
+  const lines = new Map();
+  for (const a of accounts) {
+    if (!a.seats) continue;
+    const { chip, line } = seatsText(a);
+    lines.set(a.provider, `${a.seats.app} · ${chip}\n${line}`);
+  }
+  return [...lines.values()].join("\n");
+}
+
+export function switchFeedback(reply, provider, id) {
+  const account = reply.accounts.find(a => a.provider === provider && a.id === id);
+  if (reply.switched_to_requested === false) return t("switch_not_held");
+  if (reply.cli_signin_ended_at) return t("cliSignInEnded");
+  if (reply.switched_to_requested !== true || !account?.active) return t("switch_unverified");
+  const name = account.alias || account.email || t("unknownAccount");
+  if (account.seats) return seatsText(account).line;
+  if (provider === "codex" && (reply.desktop?.status === "shared" || account.desktop)) {
+    return t("codexRestartTitle", { name });
+  }
+  if (reply.desktop?.status === "guided") {
+    return t("desktopGuideTitle", { app: provider === "gemini" ? "Antigravity" : "Claude Desktop", name });
+  }
+  return "";
+}
+
 export const money = (v) => (v == null ? "" : `$${Number(v).toLocaleString(undefined, { maximumFractionDigits: 2 })}`);
 export const pct = (v) => `${Math.round(v)}%`;
 export const amount = (v) => Number(v).toLocaleString(undefined, { maximumFractionDigits: 2 });

@@ -31,7 +31,9 @@ Your Claude Code, Codex, and Google Gemini (CLI & Antigravity) plan limits, righ
 Add accounts in **Settings → Accounts**: SlopBar opens the CLI's own sign-in (`claude auth login` / `codex login`) in an isolated folder, so your current login is untouched. It uses the CLI on PATH as Windows has it now (one installed while SlopBar runs counts, with no restart), in its installer's usual folder (even one the installer left off PATH; a terminal, and `slopbar-run`, need that folder on your user PATH), in a WSL distro, or, for Claude Code, the copy the Claude desktop app keeps for itself. Without one, install it from PowerShell and add the account again: Claude Code with `irm https://claude.ai/install.ps1 | iex` (or `winget install Anthropic.ClaudeCode`), the Codex CLI with `powershell -ExecutionPolicy ByPass -c "irm https://chatgpt.com/codex/install.ps1 | iex"` (or `npm install -g @openai/codex`). Switching rewrites the CLI's login files in place; the official CLI keeps doing all the work. Switch from the flyout with **Use**, or turn on **Switch automatically** to move to the account with the most headroom when the active one reaches your threshold.
 
 > [!NOTE]
-> A running Codex session keeps its account until you restart it.
+> **Use** selects the saved CLI login. SlopBar reads it back, checks the next refresh and pauses automatic switching for five minutes. For 45 seconds after a manual Claude switch on Windows, it also watches for the exact previous login or account metadata being written back and can repair each once. Signing out, renewing the login or selecting another account stops that repair.
+>
+> When the Windows CLI and a detected desktop account differ, the flyout and Settings show both. **Guide desktop sign-in after Use** can open Claude Desktop or Antigravity for you to sign in. Gemini CLI and Antigravity have separate sign-ins. Restart running Codex sessions to pick up a shared CLI login. Use does not change a separate ChatGPT session.
 
 ### Turning sharing on
 

@@ -3,7 +3,7 @@ import { MARK } from "./marks.js";
 import { observeFrontend } from "./diagnostics.js";
 import { creditAdviceText } from "./alerts.js";
 import { sparkline } from "./sparkline.js";
-import { accountTip, cliSignInText } from "./accounttext.js";
+import { accountTip, cliSignInText, driftLines, switchFeedback } from "./accounttext.js";
 import { orderAccounts } from "./accountorder.js";
 
 const { invoke } = window.__TAURI__.core;
@@ -109,9 +109,12 @@ listen("update-installed", ({ payload: version }) => showToast(t("updatedTo", { 
 if (IS_DOCK) listen("compact-toggled", ({ payload: on }) => showToast(t(on ? "compactOn" : "compactOff")));
 
 listen("account-switched", ({ payload: s }) => {
-  const name = PROVIDER_NAME[s.provider];
+  const name = PROVIDER_NAME[s.provider] + " CLI";
   showToast(t(s.auto ? "switchedAuto" : "switched", { provider: name, to: s.to ?? "" }));
 });
+
+let switching = false;
+listen("switch-not-held", ({ payload }) => showToast(PROVIDER_NAME[payload] + " · " + t("switch_not_held")));
 
 function renderCompact(snap) {
   let items;
@@ -194,6 +197,9 @@ function renderDetails(snap) {
   const notice = document.getElementById("panel-notice");
   notice.textContent = toast ?? "";
   notice.hidden = !toast;
+  const drift = document.getElementById("desktop-drift");
+  drift.textContent = driftLines(snap.accounts);
+  drift.hidden = !drift.textContent;
   $updated.textContent = snap.updated_at ? time(snap.updated_at) : "";
   renderCompactOffer(snap);
   if (!snap.accounts.length) {
@@ -232,7 +238,7 @@ function renderDetails(snap) {
             ${a.plan ? `<span class="plan">${esc(a.plan)}</span>` : ""}
             ${sparkline(trails[`${provider}:${a.id}`], { silent: !!from })}
             ${a.active
-              ? `<span class="in-use ${a.pending ? "pending" : ""}">${t("inUse")}</span>`
+              ? `<span class="in-use">${a.seats ? "CLI" : t("inUse")}</span>`
               : `<button class="use" data-provider="${provider}" data-id="${esc(a.id)}">${t("use")}</button>`}
           </div>
           ${seatsLine(a)}
@@ -298,7 +304,7 @@ function renderCompactList(snap) {
         ${sparkline(trails[key], { tooltip: false, silent: r.shared })}
         <b class="pct ${r.shared ? "shared" : ""}" style="color:${w ? color(w.used_percent) : "var(--text-2)"}" aria-label="${esc(usedText)}">${r.shared && w ? `<span class="glyph" aria-hidden="true">\uE977</span>` : ""}${used}</b>
         ${a.active
-          ? `<span class="in-use ${a.pending ? "pending" : ""}">${t("inUse")}</span>`
+          ? `<span class="in-use">${a.seats ? "CLI" : t("inUse")}</span>`
           : `<button class="use" data-provider="${a.provider}" data-id="${esc(a.id)}" aria-label="${esc(`${t("use")} ${accountName(a)}`)}">${t("use")}</button>`}
       </div>`;
   }).join("")}</div>`);
@@ -374,21 +380,24 @@ $accounts.addEventListener("click", async (e) => {
     return;
   }
   const button = e.target.closest("button.use");
-  if (!button) return;
+  if (!button || switching) return;
   const { provider, id } = button.dataset;
+  switching = true;
   button.disabled = true;
   button.classList.add("busy");
-  // Show the new active account right away; the backend confirms (or reverts) it.
-  const before = lastSnap;
-  render({
-    ...lastSnap,
-    accounts: lastSnap.accounts.map((a) => (a.provider === provider ? { ...a, active: a.id === id, pending: a.id === id } : a)),
-  });
+  showToast(t("switching"));
   try {
-    render(await invoke("switch_account", { provider, id }));
+    const reply = await invoke("switch_account", { provider, id });
+    render(reply);
+    const feedback = switchFeedback(reply, provider, id);
+    if (feedback) showToast(feedback);
   } catch (err) {
-    render(before);
+    render(await invoke("get_usage").catch(() => lastSnap));
     showToast(errorText(PROVIDER_NAME[provider], String(err)));
+  } finally {
+    switching = false;
+    button.disabled = false;
+    button.classList.remove("busy");
   }
 });
 

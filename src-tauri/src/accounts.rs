@@ -21,6 +21,9 @@ use serde_json::{json, Value};
 
 use crate::sources::{self, Source};
 
+mod switch_check;
+pub use switch_check::SwitchCheck;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Provider {
@@ -435,13 +438,19 @@ fn write_login(slot: &Slot, source: &Source) -> std::io::Result<()> {
     match slot.provider {
         Provider::Claude => {
             let path = source.claude_dir().join(".credentials.json");
-            let mut creds = read_json(&path).unwrap_or_else(|| json!({}));
+            let config = source.claude_json();
+            let object = |path: &Path| -> std::io::Result<Value> {
+                if !path.try_exists()? { return Ok(json!({})); }
+                read_json(path).filter(Value::is_object)
+                    .ok_or_else(|| std::io::Error::other("invalid Claude configuration"))
+            };
+            let mut creds = object(&path)?;
+            let mut cfg = object(&config)?;
             creds["claudeAiOauth"] = slot.data["credentials"]["claudeAiOauth"].clone();
             creds["organizationUuid"] = slot.data["credentials"]["organizationUuid"].clone();
             write_json(&path, &creds)?;
             // The rest of .claude.json is user config and history; only the account block changes.
-            let config = source.claude_json();
-            if let (Some(mut cfg), false) = (read_json(&config), slot.data["oauth_account"].is_null()) {
+            if !slot.data["oauth_account"].is_null() {
                 cfg["oauthAccount"] = slot.data["oauth_account"].clone();
                 write_json(&config, &cfg)?;
             }
@@ -471,7 +480,7 @@ fn write_login(slot: &Slot, source: &Source) -> std::io::Result<()> {
                     }
                 }
                 accounts["active"] = Value::String(email.clone());
-                let _ = write_json(&accounts_path, &accounts);
+                write_json(&accounts_path, &accounts)?;
             }
             Ok(())
         }
@@ -741,7 +750,7 @@ pub fn capture(sources: &[Source]) -> Active {
 }
 
 /// Signs every source where the provider is installed into the account `id`.
-pub fn switch(sources: &[Source], provider: Provider, id: &str) -> Result<(), String> {
+pub fn switch(sources: &[Source], provider: Provider, id: &str, manual: bool) -> Result<SwitchCheck, String> {
     // Sync live logins first: the account being left may have refreshed its tokens.
     capture(sources);
     // Where no source has the CLI's folder: a CLI installed on Windows but not run yet gets one,
@@ -750,10 +759,14 @@ pub fn switch(sources: &[Source], provider: Provider, id: &str) -> Result<(), St
     let unused_cli = sources.iter().all(|s| !installed(provider, s))
         && crate::cli::find(provider).is_some_and(|f| f.kind != crate::cli::Kind::DesktopApp);
     let _guard = VAULT.lock().unwrap();
-    let mut target = load_slots()
-        .into_iter()
+    let slots = load_slots();
+    let mut target = slots.iter()
         .find(|s| s.provider == provider && s.id == id)
+        .cloned()
         .ok_or("account not found")?;
+    if target.is_antigravity() {
+        return Err("antigravity_guided_switch".into());
+    }
     // A project profile holding this account hands its (possibly newer) login over first, so
     // the account is never signed in at two places at once (see "Project profiles" below).
     if let (Some(vault), Some(root)) = (vault_dir(), profiles_root()) {
@@ -761,26 +774,25 @@ pub fn switch(sources: &[Source], provider: Provider, id: &str) -> Result<(), St
             target = newer;
         }
     }
-    let mut written = 0;
+    let mut check = SwitchCheck::new(&target, manual);
     for source in sources.iter().filter(|s| installed(provider, s)) {
-        write_login(&target, source).map_err(|e| format!("{}: {e}", source.label))?;
-        written += 1;
+        check.write(&target, source, &slots)?;
     }
-    if written == 0 {
+    if check.is_empty() {
         if let Some(source) = sources.iter().find(|s| s.distro.is_none()).filter(|_| unused_cli) {
             let dir = match provider {
                 Provider::Claude => source.claude_dir(),
                 Provider::Codex => source.codex_dir(),
                 Provider::Gemini => source.gemini_dir(),
             };
-            std::fs::create_dir_all(&dir).and_then(|_| write_login(&target, source)).map_err(|e| format!("{}: {e}", source.label))?;
-            written += 1;
+            std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", source.label))?;
+            check.write(&target, source, &slots)?;
         }
     }
-    if written == 0 {
+    if check.is_empty() {
         return Err("CLI not found".into());
     }
-    Ok(())
+    Ok(check)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -900,7 +912,7 @@ fn write_profile(slot: &Slot, dir: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
     match slot.provider {
         Provider::Claude => {
-            // `write_login` only replaces the account block of an existing .claude.json.
+            // A project profile should not repeat onboarding.
             let config = dir.join(".claude.json");
             if !config.exists() {
                 write_json(&config, &json!({ "hasCompletedOnboarding": true }))?;

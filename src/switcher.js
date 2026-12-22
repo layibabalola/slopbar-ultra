@@ -3,7 +3,7 @@
 import { t, translateDom, setLanguage, setSystemLocale, setThisMachine, setSharing, errorText, windowLabel, placesText } from "./i18n.js";
 import { MARK } from "./marks.js";
 import { observeFrontend } from "./diagnostics.js";
-import { cliSignInText } from "./accounttext.js";
+import { cliSignInText, switchFeedback } from "./accounttext.js";
 
 const { invoke } = window.__TAURI__.core;
 const { listen } = window.__TAURI__.event;
@@ -58,7 +58,8 @@ function render() {
     const places = placesText(a);
     // A saved CLI sign-in that ended or ends soon, named before Enter is pressed on it.
     const cli = cliSignInText(a);
-    const meta = [PROVIDER_NAME[a.provider], a.alias ? a.email : "", a.plan, places.names.length ? places.short : "", cli?.label].filter(Boolean).join(" · ");
+    const seat = a.seats ? (a.desktop ? t("desktopApp") : "CLI") + " · " + t("seatsChip") : "";
+    const meta = [PROVIDER_NAME[a.provider], seat, a.alias ? a.email : "", a.plan, places.names.length ? places.short : "", cli?.label].filter(Boolean).join(" · ");
     return `<li role="option" id="option-${i}" data-i="${i}" aria-selected="${i === selected}" ${cli ? `title="${esc(cli.hint)}"` : ""}>
       <span class="mark-box" title="${PROVIDER_NAME[a.provider]}">${MARK[a.provider]}</span>
       <span class="who"><b>${esc(name(a))}</b><small>${esc(meta)}</small></span>
@@ -86,7 +87,13 @@ async function choose(i) {
   $hint.textContent = t("switching");
   try {
     snapshot = await invoke("switch_account", { provider: a.provider, id: a.id });
-    invoke("hide_switcher");
+    const feedback = switchFeedback(snapshot, a.provider, a.id);
+    if (!feedback) invoke("hide_switcher");
+    else {
+      render();
+      $hint.textContent = feedback;
+      $hint.classList.add("error");
+    }
   } catch (err) {
     $hint.textContent = errorText(PROVIDER_NAME[a.provider], String(err));
     $hint.classList.add("error");

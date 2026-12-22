@@ -82,6 +82,8 @@ pub enum Action {
     Remove,
     SwitchManual,
     SwitchAuto,
+    SwitchRepair,
+    SwitchVerification,
     Cleanup,
     CacheSave,
     HistorySave,

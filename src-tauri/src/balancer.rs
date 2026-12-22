@@ -17,7 +17,7 @@ use crate::model::AccountUsage;
 use crate::settings::Settings;
 
 /// Minimum time between automatic switches of the same provider.
-const COOLDOWN: Duration = Duration::from_secs(5 * 60);
+pub(crate) const COOLDOWN: Duration = Duration::from_secs(5 * 60);
 /// A candidate must be this far below the threshold, so it doesn't bounce straight back.
 const HYSTERESIS: f64 = 10.0;
 

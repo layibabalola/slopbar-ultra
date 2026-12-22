@@ -770,7 +770,7 @@ pub fn checks(inputs: &Inputs, now: DateTime<Utc>) -> Report {
         let desktop = d.desktop.as_deref().map_or_else(|| "an account SlopBar does not have".into(), |n| crate::mcp::clipped(n, crate::mcp::NAME_ROOM));
         checks.push(check(format!("desktop_drift:{}", a.provider.key()), Status::Warning,
             format!("{} and the CLI use different accounts", d.app),
-            format!("CLI: {} · Desktop: {desktop}. Sign {} in with the CLI's account from its own account menu, or use another account with \"Use also switches the desktop app\" on to move both.",
+            format!("CLI: {} · Desktop: {desktop}. Sign {} in with the CLI's account from its own account menu.",
                 crate::mcp::clipped(d.cli.as_deref().unwrap_or_default(), crate::mcp::NAME_ROOM), d.app),
             Some(Fix::OpenSettings { page: "accounts" })));
     }

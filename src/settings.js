@@ -1,7 +1,7 @@
 import { MARK } from "./marks.js";
 import { observeFrontend } from "./diagnostics.js";
 import { sparkline } from "./sparkline.js";
-import { money, pct, amount, renewalText, adviceText, creditsLine, extraUsageLine, cliSignInText } from "./accounttext.js";
+import { money, pct, amount, renewalText, adviceText, creditsLine, extraUsageLine, cliSignInText, driftLines, switchFeedback } from "./accounttext.js";
 import { adviceCard, machinesCard } from "./advicetext.js";
 import { t, translateDom, setLanguage, setSystemLocale, setThisMachine, setSharing, LANGUAGES, resetText, groupResets, errorText, accountErrorText, duration, shortDate, shortDay, dayTime, windowLabel, windowResetText, visibleResetWindows, placesText, overlapText, seatsText, shownReading, currentWindows } from "./i18n.js";
 
@@ -202,15 +202,29 @@ function rotateControl(key) {
   return `<label class="web-use" title="${esc(hint)}">${t("graceful")} <select data-rotate-at="${esc(key)}">${options.join("")}</select></label>`;
 }
 
+let switching = false;
+const useNotices = new Map();
+function useNotice(provider, text) {
+  useNotices.set(provider, text);
+  if (settings) renderAccounts();
+  if (text) $(`use-notice-${provider}`)?.scrollIntoView({ block: "nearest" });
+}
+listen("switch-not-held", ({ payload }) => useNotice(payload, t("switch_not_held")));
+
 function renderAccounts() {
   patch($("accounts"), PROVIDERS.filter(([p]) => settings.providers[p]).map(([p, name]) => {
     const list = snapshot.accounts.filter((a) => a.provider === p);
+    const drift = driftLines(list);
     const rule = settings.balancer[p];
     return `
       <div class="provider">
         <div class="provider-head">
           <span class="logo ${p}">${MARK[p]}</span><h3>${name}</h3>
           <button class="btn" data-add="${p}"><svg viewBox="0 0 16 16"><path d="M8 3v10M3 8h10"/></svg>${t("addAccount")}</button>
+        </div>
+        <div data-key="status-${p}" role="status">
+          ${useNotices.get(p) ? `<p id="use-notice-${p}" class="hint notice">${esc(useNotices.get(p))}</p>` : ""}
+          ${drift ? `<p class="hint notice drift">${esc(drift)}</p>` : ""}
         </div>
         <div class="group">
           ${list.length ? list.map((a) => accountRow(p, a)).join("") : `<div class="empty">${t("noAccounts")}</div>`}
@@ -287,19 +301,26 @@ $("accounts").addEventListener("click", async (e) => {
   const remove = e.target.closest("[data-remove]");
   const use = e.target.closest("[data-use]");
   if (use) {
+    if (switching) return;
     const { use: provider, id } = use.dataset;
     // Its saved CLI sign-in ended: switching stops the CLI until it signs in again, so ask first.
     const cli = cliSignInText(snapshot.accounts.find((a) => a.provider === provider && a.id === id) ?? {});
     if (cli?.ended && !confirm(`${cli.label}\n\n${cli.hint}`)) return;
-    const before = snapshot;
-    // Mark the new account at once; the backend confirms (or reverts) it.
-    snapshot = { ...snapshot, accounts: snapshot.accounts.map((a) => (a.provider === provider ? { ...a, active: a.id === id } : a)) };
-    renderAccounts();
+    switching = true;
+    use.disabled = true;
+    useNotice(provider, t("switching"));
     try {
       snapshot = await invoke("switch_account", { provider, id });
+      // The provider banner follows live drift and clears as soon as the desktop catches up.
+      const mismatch = snapshot.accounts.some(a => a.provider === provider && a.id === id && a.seats);
+      useNotice(provider, mismatch && snapshot.switched_to_requested && !snapshot.cli_signin_ended_at
+        ? "" : switchFeedback(snapshot, provider, id));
     } catch (err) {
-      snapshot = before;
-      alert(errorText(providerName(provider), String(err)));
+      snapshot = await invoke("get_usage").catch(() => snapshot);
+      useNotice(provider, errorText(providerName(provider), String(err)));
+    } finally {
+      use.disabled = false;
+      switching = false;
     }
     renderAccounts();
   } else if (add) {

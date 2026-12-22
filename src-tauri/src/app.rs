@@ -50,7 +50,9 @@ pub struct AppState {
     active_saved: Mutex<Option<Instant>>,
     /// Tokens by account, repository and model from the CLIs' files here, read after each refresh.
     pub(crate) usage_index: Mutex<Option<std::sync::Arc<usage_index::Index>>>,
-    /// When each provider was last switched automatically (the balancer's cooldown).
+    /// Serialize only local switch writes and their checks, never a network refresh.
+    switch_gate: tokio::sync::Mutex<()>,
+    /// When each provider was last switched, manually or automatically.
     pub(crate) last_switch: Mutex<HashMap<Provider, Instant>>,
     /// A graceful switch waiting for Claude Code sessions to wrap up (see `wind_down`).
     pub(crate) wind_down: Mutex<wind_down::Tracker>,
@@ -599,15 +601,14 @@ async fn export_diagnostics(app: AppHandle) -> Result<String, String> {
     Ok(path.to_string_lossy().into_owned())
 }
 
-/// An agent's switch: the same as Use in Settings, then the balancer's cooldown so the next poll
-/// does not switch straight back. Returns the new snapshot and whether the account held.
+/// The UI and agents use the same verified switch and cooldown.
 async fn agent_switch(app: &AppHandle, provider: Provider, id: String) -> Result<serde_json::Value, String> {
     // A saved CLI sign-in that had ended before the switch: the CLI stops until it signs in again.
     let ended_at = app.state::<AppState>().snapshot.lock().unwrap().accounts.iter()
         .find(|a| a.provider == provider && a.id == id && !a.active)
         .and_then(|a| a.cli_ends_at).filter(|t| *t <= chrono::Utc::now());
-    switch_to(app, provider, id.clone(), false).await?;
-    app.state::<AppState>().last_switch.lock().unwrap().insert(provider, Instant::now());
+    let started = Instant::now();
+    let event = switch_to(app, provider, id.clone(), false).await?;
     let desktop = switch_desktop(app, provider, &id).await;
     // A refresh tells whether the switch held; one that gave up waiting cannot tell (null).
     let refreshed = refresh_within(app).await;
@@ -616,6 +617,14 @@ async fn agent_switch(app: &AppHandle, provider: Provider, id: String) -> Result
     let mut result = serde_json::to_value(snapshot).map_err(|e| e.to_string())?;
     result["switched_to_requested"] = held.into();
     result["desktop"] = serde_json::to_value(desktop).map_err(|e| e.to_string())?;
+    app.state::<AppState>().diagnostics.record(Some(provider), Some(&id), diagnostics::Event::Action {
+        action: diagnostics::Action::SwitchVerification,
+        code: match held { Some(true) => diagnostics::Code::Ok, Some(false) => diagnostics::Code::WrongAccount, None => diagnostics::Code::Uncertain },
+        elapsed_ms: diagnostics::millis(started),
+    });
+    if held == Some(true) && ended_at.is_none() {
+        let _ = app.emit("account-switched", event);
+    }
     if let Some(at) = ended_at {
         result["cli_signin_ended_at"] = serde_json::json!(at);
         result["warning"] = "This account's saved CLI sign-in had ended, so the CLI stops until it signs in again: the user runs `claude /login`, or switches back. Next time, sign_in_all signs it in again first, without switching.".into();
@@ -656,8 +665,8 @@ async fn switch_desktop(app: &AppHandle, provider: Provider, id: &str) -> deskto
                 return DesktopSwitch::Already;
             }
             let _ = desktop_apps::open_claude();
-            let _ = crate::notify::notify(app.clone(), crate::i18n::t(&lang, "desktopGuideTitle", &[("name", &name)]),
-                crate::i18n::t(&lang, "desktopGuideBody", &[("name", &name)]), None, None);
+            let _ = crate::notify::notify(app.clone(), crate::i18n::t(&lang, "desktopGuideTitle", &[("app", "Claude Desktop"), ("name", &name)]),
+                crate::i18n::t(&lang, "desktopGuideBody", &[("app", "Claude Desktop"), ("name", &name)]), None, None);
             let (watcher, done_name) = (app.clone(), name.clone());
             tauri::async_runtime::spawn(async move {
                 let cancelled = move || DESKTOP_GUIDE.load(std::sync::atomic::Ordering::SeqCst) != generation;
@@ -665,7 +674,7 @@ async fn switch_desktop(app: &AppHandle, provider: Provider, id: &str) -> deskto
                     .await.unwrap_or(false);
                 if signed {
                     let lang = crate::i18n::resolve(&watcher.state::<AppState>().settings.lock().unwrap().language);
-                    let _ = crate::notify::notify(watcher.clone(), crate::i18n::t(&lang, "desktopGuideDone", &[("name", &done_name)]), String::new(), None, None);
+                    let _ = crate::notify::notify(watcher.clone(), crate::i18n::t(&lang, "desktopGuideDone", &[("app", "Claude Desktop"), ("name", &done_name)]), String::new(), None, None);
                     do_refresh(&watcher).await;
                 }
             });
@@ -696,8 +705,8 @@ async fn switch_desktop(app: &AppHandle, provider: Provider, id: &str) -> deskto
             let _ = desktop_apps::open_gemini();
             let _ = crate::notify::notify(
                 app.clone(),
-                crate::i18n::t(&lang, "desktopGuideTitle", &[("name", &name)]),
-                crate::i18n::t(&lang, "desktopGuideBody", &[("name", &name)]),
+                crate::i18n::t(&lang, "desktopGuideTitle", &[("app", "Antigravity"), ("name", &name)]),
+                crate::i18n::t(&lang, "desktopGuideBody", &[("app", "Antigravity"), ("name", &name)]),
                 None,
                 None,
             );
@@ -711,7 +720,7 @@ async fn switch_desktop(app: &AppHandle, provider: Provider, id: &str) -> deskto
                     let lang = crate::i18n::resolve(&watcher.state::<AppState>().settings.lock().unwrap().language);
                     let _ = crate::notify::notify(
                         watcher.clone(),
-                        crate::i18n::t(&lang, "desktopGuideDone", &[("name", &done_name)]),
+                        crate::i18n::t(&lang, "desktopGuideDone", &[("app", "Antigravity"), ("name", &done_name)]),
                         String::new(),
                         None,
                         None,
@@ -1121,7 +1130,13 @@ fn account_label(app: &AppHandle, provider: Provider, id: &str) -> Option<String
         .and_then(|a| a.alias.clone().or(a.email.clone()))
 }
 
-async fn switch_to(app: &AppHandle, provider: Provider, id: String, auto: bool) -> Result<(), String> {
+async fn switch_to(app: &AppHandle, provider: Provider, id: String, auto: bool) -> Result<Switched, String> {
+    let state = app.state::<AppState>();
+    let gate = state.switch_gate.lock().await;
+    // A decision made before the user clicked Use may still be queued here.
+    if auto && state.last_switch.lock().unwrap().get(&provider).is_some_and(|t| t.elapsed() < balancer::COOLDOWN) {
+        return Err("switch_superseded".into());
+    }
     let found = app.state::<AppState>().sources.lock().unwrap().clone();
     let (from, left) = {
         let snapshot = app.state::<AppState>().snapshot.lock().unwrap().clone();
@@ -1130,13 +1145,20 @@ async fn switch_to(app: &AppHandle, provider: Provider, id: String, auto: bool) 
     };
     let target = id.clone();
     let started = Instant::now();
-    let result = tauri::async_runtime::spawn_blocking(move || accounts::switch(&found, provider, &target))
+    let result = tauri::async_runtime::spawn_blocking(move || accounts::switch(&found, provider, &target, !auto))
         .await
         .map_err(|e| e.to_string()).and_then(|r| r);
     app.state::<AppState>().diagnostics.record(Some(provider), Some(&id), diagnostics::Event::Action {
         action: if auto { diagnostics::Action::SwitchAuto } else { diagnostics::Action::SwitchManual },
         code: diagnostics::Code::from_error(result.as_ref().err().map(String::as_str)), elapsed_ms: diagnostics::millis(started) });
-    result?;
+    let check = result?;
+    let stamp = Instant::now();
+    state.last_switch.lock().unwrap().insert(provider, stamp);
+    if !auto && provider == Provider::Claude {
+        state.wind_down.lock().unwrap().finish();
+        if check.needs_watch() { watch_use(app.clone(), id.clone(), stamp, check); }
+    }
+    drop(gate);
     // Both were in use here now: the accounts left and the one taken, whatever the next refresh finds.
     mark_in_use(&app.state::<AppState>(), &[left, vec![(provider, id.clone())]].concat(), chrono::Utc::now());
     // The account left behind gets its project profile back at once, not at the next refresh.
@@ -1148,15 +1170,52 @@ async fn switch_to(app: &AppHandle, provider: Provider, id: String, auto: bool) 
         auto,
     };
     crate::alerts::on_switch(app, event.provider, event.to.as_deref(), event.auto);
-    let _ = app.emit("account-switched", event);
-    Ok(())
+    if auto { let _ = app.emit("account-switched", &event); }
+    Ok(event)
+}
+
+/// Catch a delayed write-back from Claude startup without blocking the window or a new Use.
+fn watch_use(app: AppHandle, id: String, stamp: Instant, mut check: accounts::SwitchCheck) {
+    tauri::async_runtime::spawn(async move {
+        let provider = Provider::Claude;
+        for second in [1, 3, 6, 10, 15, 18, 21, 25, 30, 40, 45] {
+            tokio::time::sleep(Duration::from_secs(second).saturating_sub(stamp.elapsed())).await;
+            let state = app.state::<AppState>();
+            let gate = state.switch_gate.lock().await;
+            if stamp.elapsed() > Duration::from_secs(50)
+                || state.last_switch.lock().unwrap().get(&provider) != Some(&stamp) { return; }
+            let outcome = tauri::async_runtime::spawn_blocking(move || {
+                let result = check.verify();
+                (check, result)
+            }).await;
+            drop(gate);
+            let repaired = match outcome {
+                Ok((next, Ok(changed))) => { check = next; changed }
+                _ => {
+                    state.diagnostics.record(Some(provider), Some(&id), diagnostics::Event::Action {
+                        action: diagnostics::Action::SwitchVerification, code: diagnostics::Code::WrongAccount,
+                        elapsed_ms: diagnostics::millis(stamp),
+                    });
+                    let _ = app.emit("switch-not-held", provider);
+                    refresh_soon(&app);
+                    return;
+                }
+            };
+            if repaired {
+                state.diagnostics.record(Some(provider), Some(&id), diagnostics::Event::Action {
+                    action: diagnostics::Action::SwitchRepair, code: diagnostics::Code::Ok,
+                    elapsed_ms: diagnostics::millis(stamp),
+                });
+                refresh_soon(&app);
+            }
+            if !check.needs_watch() { return; }
+        }
+    });
 }
 
 #[tauri::command]
-async fn switch_account(app: AppHandle, provider: Provider, id: String) -> Result<Snapshot, String> {
-    switch_to(&app, provider, id.clone(), false).await?;
-    switch_desktop(&app, provider, &id).await;
-    Ok(do_refresh(&app).await)
+async fn switch_account(app: AppHandle, provider: Provider, id: String) -> Result<serde_json::Value, String> {
+    agent_switch(&app, provider, id).await
 }
 
 /// Opens a terminal running the CLI's own sign-in; the account appears once it finishes.
@@ -3758,10 +3817,10 @@ async fn finish_wind_down(app: &AppHandle) {
         return;
     }
     let leased = state.leases.lock().unwrap().accounts();
-    let Some((_, target)) = balancer::decide_avoiding(&accounts, &settings, &HashMap::new(), &leased)
+    let last = state.last_switch.lock().unwrap().clone();
+    let Some((_, target)) = balancer::decide_avoiding(&accounts, &settings, &last, &leased)
         .into_iter().find(|(p, _)| *p == Provider::Claude) else { return };
     if switch_to(app, Provider::Claude, target, true).await.is_ok() {
-        state.last_switch.lock().unwrap().insert(Provider::Claude, Instant::now());
         do_refresh(app).await;
     }
 }
@@ -4463,7 +4522,6 @@ async fn refresh_locked(app: &AppHandle) -> Snapshot {
         apply_shared(&state, &settings, &mut accounts);
         *state.snapshot.lock().unwrap() = Snapshot { accounts, updated_at: Some(chrono::Utc::now()) };
         if switch_to(app, provider, id.clone(), true).await.is_ok() {
-            state.last_switch.lock().unwrap().insert(provider, Instant::now());
             for a in list.iter_mut().filter(|a| a.provider == provider) {
                 let now_active = a.id == id;
                 if now_active != a.active {
@@ -6327,6 +6385,7 @@ pub fn run() {
         settings_lock: tokio::sync::Mutex::new(()),
         account_operations: monitoring::Operations::default(),
         sign_ins: monitoring::SignIns::default(),
+        switch_gate: tokio::sync::Mutex::new(()),
         last_switch: Mutex::default(),
         wind_down: Mutex::default(),
         recent: Mutex::default(),
