@@ -296,15 +296,26 @@ struct AgyPoll {
 
 impl AgyPoll {
     fn read(&mut self, email: &str, mut run: impl FnMut(&[&str]) -> Result<Vec<u8>, &'static str>) -> Result<Vec<u8>, &'static str> {
-        // 1.5.x has no status-only login. Don't pass login arguments to an older CLI.
         let version = run(&["--version"])?;
         let version = std::str::from_utf8(&version).unwrap_or_default().trim();
-        let mut parts = version.split('.');
-        if parts.next() != Some("1") || !matches!(parts.next().and_then(|s| s.parse::<u32>().ok()), Some(6..))
-            || parts.next().and_then(|s| s.parse::<u32>().ok()).is_none() || parts.next().is_some() {
-            return Err("monitor_setup");
+        let parts: Vec<_> = version.split('.').map(|s| s.parse::<u32>().ok()).collect();
+        match parts.as_slice() {
+            [Some(1), Some(6..), Some(_)] => self.check_login(email, run(&["login", "--status"]))?,
+            // These builds support the quota subcommand but have no status-only login.
+            // Allow only that command, inside the single-process Windows job.
+            [Some(1), Some(5), Some(25 | 26)] if cfg!(windows) => {}
+            _ => return Err("monitor_setup"),
         }
-        let status = match run(&["login", "--status"]) {
+        if self.timed_out.as_deref().is_some_and(|e| e.eq_ignore_ascii_case(email)) {
+            return Err("timeout");
+        }
+        let result = run(&["usage", "--json"]);
+        self.timed_out = matches!(result, Err("timeout")).then(|| email.to_owned());
+        result
+    }
+
+    fn check_login(&mut self, email: &str, status: Result<Vec<u8>, &'static str>) -> Result<(), &'static str> {
+        let status = match status {
             Ok(status) => status,
             Err("token_invalid") => {
                 self.timed_out = None;
@@ -318,14 +329,7 @@ impl AgyPoll {
         if !signed_in.is_some_and(|user| user.eq_ignore_ascii_case(email)) {
             return Err("monitor_setup");
         }
-        // A stale login may still pass --status but leave usage waiting for the browser.
-        // After a timeout only check status until we see a sign-out or SlopBar restarts.
-        if self.timed_out.as_deref().is_some_and(|e| e.eq_ignore_ascii_case(email)) {
-            return Err("timeout");
-        }
-        let result = run(&["usage", "--json"]);
-        self.timed_out = matches!(result, Err("timeout")).then(|| email.to_owned());
-        result
+        Ok(())
     }
 }
 
@@ -341,7 +345,7 @@ pub async fn fetch_antigravity(email: Option<&str>, observe: &super::evidence::O
             let mut cmd = crate::sources::command(&exe.to_string_lossy());
             cmd.args(args)
                 .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
-            let out = crate::sources::output_within(&mut cmd, std::time::Duration::from_secs(15)).ok_or("timeout")?;
+            let out = crate::sources::single_process_output(&mut cmd, std::time::Duration::from_secs(15)).ok_or("timeout")?;
             out.status.success().then_some(out.stdout).ok_or("token_invalid")
         })
     })
@@ -369,12 +373,33 @@ mod tests {
 
     #[test]
     fn agy_never_asks_legacy_or_unknown_clis_to_log_in() {
-        for version in ["1.5.20", "1.5.25", "1.5.26", "", "unknown", "1.6.unknown"] {
+        for version in ["1.5.20", "", "unknown", "1.6.unknown"] {
             let result = AgyPoll::default().read(EMAIL, |args| {
                 assert_eq!(args, ["--version"]);
                 Ok(version.as_bytes().to_vec())
             });
             assert_eq!(result, Err("monitor_setup"));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn agy_legacy_quota_subcommand_never_enters_login_or_prompt_mode() {
+        for version in ["1.5.25", "1.5.26"] {
+            let mut poll = AgyPoll::default();
+            for result in [Ok(b"{}".to_vec()), Err("token_invalid"), Err("timeout")] {
+                let mut calls = Vec::new();
+                let actual = poll.read(EMAIL, |args| {
+                    calls.push(args.join(" "));
+                    if args == ["--version"] { Ok(version.as_bytes().to_vec()) } else { result.clone() }
+                });
+                assert_eq!(actual, result);
+                assert_eq!(calls, ["--version", "usage --json"]);
+            }
+            assert_eq!(poll.read(EMAIL, |args| {
+                assert_eq!(args, ["--version"]);
+                Ok(version.as_bytes().to_vec())
+            }), Err("timeout"));
         }
     }
 

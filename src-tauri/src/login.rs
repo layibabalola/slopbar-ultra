@@ -281,6 +281,13 @@ pub fn logout(provider: Provider, source: &Source, dir: &Path, native: &str) {
     }
 }
 
+#[derive(Clone, Copy)]
+enum ChildPolicy {
+    Inherit,
+    AllowBreakaway,
+    NoChildren,
+}
+
 impl ProcessTree {
     pub fn spawn(command: &mut Command, visible: bool) -> std::io::Result<(Child, Self)> {
         Self::spawn_with(command, visible, false)
@@ -290,6 +297,15 @@ impl ProcessTree {
     /// Only SlopBar's own sign-in page launcher asks (see `signin::open`), so the browser window
     /// it opens outlives the sign-in; the CLIs never ask, so they still die with the tree.
     pub fn spawn_with(command: &mut Command, visible: bool, breakaway: bool) -> std::io::Result<(Child, Self)> {
+        Self::spawn_limited(command, visible, if breakaway { ChildPolicy::AllowBreakaway } else { ChildPolicy::Inherit })
+    }
+
+    /// Background quota reads must not be able to start a browser launcher.
+    pub(crate) fn spawn_single(command: &mut Command) -> std::io::Result<(Child, Self)> {
+        Self::spawn_limited(command, false, ChildPolicy::NoChildren)
+    }
+
+    fn spawn_limited(command: &mut Command, visible: bool, policy: ChildPolicy) -> std::io::Result<(Child, Self)> {
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -308,7 +324,7 @@ impl ProcessTree {
         #[cfg(not(windows))]
         let _ = visible;
         let mut child = command.spawn()?;
-        let result = Self::attach_with(&child, breakaway);
+        let result = Self::attach_with(&child, policy);
         #[cfg(windows)]
         let result = result.and_then(|tree| {
             resume(&child)?;
@@ -509,10 +525,10 @@ unsafe impl Send for ProcessTree {}
 impl ProcessTree {
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn attach(child: &Child) -> std::io::Result<Self> {
-        Self::attach_with(child, false)
+        Self::attach_with(child, ChildPolicy::Inherit)
     }
 
-    fn attach_with(child: &Child, breakaway: bool) -> std::io::Result<Self> {
+    fn attach_with(child: &Child, policy: ChildPolicy) -> std::io::Result<Self> {
         use std::os::windows::io::AsRawHandle;
         use windows_sys::Win32::System::JobObjects::*;
         let tree = Self(unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) });
@@ -520,8 +536,15 @@ impl ProcessTree {
             return Err(std::io::Error::last_os_error());
         }
         let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
-        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-            | if breakaway { JOB_OBJECT_LIMIT_BREAKAWAY_OK } else { 0 };
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        match policy {
+            ChildPolicy::Inherit => {}
+            ChildPolicy::AllowBreakaway => info.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_BREAKAWAY_OK,
+            ChildPolicy::NoChildren => {
+                info.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
+                info.BasicLimitInformation.ActiveProcessLimit = 1;
+            }
+        }
         let ok = unsafe {
             SetInformationJobObject(
                 tree.0,
@@ -557,7 +580,7 @@ impl ProcessTree {
         Ok(Self)
     }
 
-    fn attach_with(child: &Child, _: bool) -> std::io::Result<Self> {
+    fn attach_with(child: &Child, _: ChildPolicy) -> std::io::Result<Self> {
         Self::attach(child)
     }
 }
