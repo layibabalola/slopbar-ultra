@@ -8,17 +8,13 @@
 //!   (`%APPDATA%\Claude`, or the packaged app's redirected copy). Only that key is read; the rest
 //!   of the file (its encrypted token caches among it) is never looked at. A Claude slot id is
 //!   `<account uuid>:<organization uuid>`, so the uuid names the slot.
-//! - **The Codex app** runs the Codex CLI's own app server on `~/.codex`, so it shares the CLI's
-//!   `auth.json`: it is signed in to whatever the CLI on Windows is. Switching the CLI switches
-//!   it too, once the app reloads its sign-in (restarting it does).
+//! - A running ChatGPT app can have its own account. Shared Codex CLI state alone
+//!   cannot verify a new desktop sign-in.
 //! - **Antigravity** (Google's Gemini desktop app) writes `agy.onboarding.lastLoginUsername` into
 //!   `%APPDATA%\Antigravity\app_storage.json`. Only that key is read; the rest of the file is
 //!   never looked at. It matches a Gemini account by email.
 //!
-//! Neither app offers a supported way for another program to sign it in or out (Claude's
-//! `claude://` links open chats and sessions only), so switching the desktop app is a guided
-//! step: SlopBar opens the app, names the account to sign in with, and watches for it to change
-//! (see `Guide`).
+//! After local Use, Windows can select an exact match in the app menu (see automatic).
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -29,6 +25,8 @@ use crate::accounts::Provider;
 use crate::model::{AccountUsage, SeatDrift};
 
 pub(crate) mod follow;
+#[cfg(any(feature = "desktop", test))]
+pub(crate) mod automatic;
 
 /// How remote machines (through presence) and the UI name the desktop app as a place in use.
 pub const PLACE: &str = "Desktop app";
@@ -40,6 +38,8 @@ pub enum Signed {
     ClaudeAccount(String),
     /// The Codex app shares the CLI's sign-in on Windows.
     SharesCli,
+    /// Last exact account observed in the ChatGPT desktop UI.
+    ChatGptEmail(String),
     /// An Antigravity (Gemini desktop) account, by its signed-in email/username.
     GeminiEmail(String),
 }
@@ -120,7 +120,7 @@ fn read_claude() -> Option<Signed> {
 }
 
 /// Whether the Codex desktop app is installed for this user (it unpacks its CLI here).
-fn codex_installed() -> bool {
+pub(crate) fn codex_installed() -> bool {
     let Some(local) = std::env::var_os("LOCALAPPDATA") else { return false };
     let local = PathBuf::from(local);
     if local.join("OpenAI").join("Codex").join("bin").is_dir() {
@@ -175,6 +175,20 @@ fn read_gemini() -> Option<Signed> {
     read_antigravity_email().map(Signed::GeminiEmail)
 }
 
+// A packaged ChatGPT window may retain another login after the CLI changes.
+// Keep at most one UI observation in memory for this switch, never a credential.
+static CHATGPT: std::sync::Mutex<Option<(Instant, String)>> = std::sync::Mutex::new(None);
+
+pub fn remember_chatgpt(email: &str) {
+    *CHATGPT.lock().unwrap() = Some((Instant::now(), email.into()));
+}
+
+fn chatgpt() -> Option<Signed> {
+    let mut last = CHATGPT.lock().unwrap();
+    if last.as_ref().is_some_and(|(at, _)| at.elapsed() >= GUIDE_FOR) { *last = None; }
+    last.as_ref().map(|(_, email)| Signed::ChatGptEmail(email.clone()))
+}
+
 /// Reads all desktop apps. Cheap: two small files and a few directory checks.
 pub fn read() -> Apps {
     if !cfg!(windows) {
@@ -182,12 +196,15 @@ pub fn read() -> Apps {
     }
     // With CODEX_HOME set, the CLI SlopBar sees may not use the home the app does.
     let shares = std::env::var_os("CODEX_HOME").is_none_or(|h| h.is_empty());
-    let codex = codex_installed();
+    let installed = codex_installed();
+    let packaged = std::env::var_os("LOCALAPPDATA").is_some_and(|base|
+        PathBuf::from(base).join("Packages").join("OpenAI.Codex_2p2nqsd0c76g0").is_dir());
+    let codex = if packaged { chatgpt() } else { (shares && installed).then_some(Signed::SharesCli) };
     Apps {
         claude: read_claude(),
-        codex: (shares && codex).then_some(Signed::SharesCli),
+        codex_elsewhere: installed && codex.is_none(),
+        codex,
         gemini: read_gemini(),
-        codex_elsewhere: !shares && codex,
     }
 }
 
@@ -201,7 +218,7 @@ pub fn unseen(list: &[AccountUsage], apps: &Apps) -> Vec<Provider> {
     if matches!(apps.claude, Some(Signed::ClaudeAccount(_))) && !list.iter().any(|a| a.provider == Provider::Claude && a.desktop) {
         out.push(Provider::Claude);
     }
-    if apps.codex_elsewhere {
+    if apps.codex_elsewhere || (matches!(apps.codex, Some(Signed::ChatGptEmail(_))) && !list.iter().any(|a| a.provider == Provider::Codex && a.desktop)) {
         out.push(Provider::Codex);
     }
     if matches!(apps.gemini, Some(Signed::GeminiEmail(_))) && !list.iter().any(|a| a.provider == Provider::Gemini && a.desktop) {
@@ -220,6 +237,7 @@ fn matches(a: &AccountUsage, signed: &Signed) -> bool {
     match signed {
         Signed::ClaudeAccount(uuid) => a.provider == Provider::Claude && a.id.split(':').next() == Some(uuid.as_str()),
         Signed::SharesCli => on_windows(a),
+        Signed::ChatGptEmail(email) => a.provider == Provider::Codex && a.email.as_deref().is_some_and(|e| e.eq_ignore_ascii_case(email)),
         Signed::GeminiEmail(email) => a.provider == Provider::Gemini && a.email.as_deref().is_some_and(|e| e.eq_ignore_ascii_case(email)),
     }
 }
@@ -265,6 +283,9 @@ pub fn apply(list: &mut [AccountUsage], apps: &Apps) {
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case", tag = "status")]
 pub enum DesktopSwitch {
+    /// Waiting for independent confirmation of a local desktop switch.
+    Switching,
+    SignInRequired,
     /// "Use also switches the desktop app" is off.
     Off,
     /// No desktop app for this provider here.
@@ -475,6 +496,22 @@ mod tests {
         let mut list = vec![account(Provider::Claude, "u1:o1", "a@example.invalid", &["Windows"])];
         apply(&mut list, &Apps { claude: Some(Signed::ClaudeAccount("zz".into())), ..Default::default() });
         assert_eq!(list[0].seats.as_ref().unwrap().desktop, None);
+    }
+
+    #[test]
+    fn independent_chatgpt_identity_can_differ_from_codex_and_ambiguous_targets_are_skipped() {
+        let p = Provider::Codex;
+        let mut rows = vec![account(p, "one", "one@example.invalid", &["Windows"]),
+            account(p, "two", "two@example.invalid", &[])];
+        apply(&mut rows, &Apps { codex: Some(Signed::ChatGptEmail("two@example.invalid".into())), ..Default::default() });
+        assert!(!rows[0].desktop && rows[1].desktop && rows[0].seats.is_some());
+        assert!(automatic::Target::new(p, "one", &rows).is_some());
+        assert!(automatic::Target::new(p, "two", &rows).is_none());
+        rows[1].email = Some("ONE@example.invalid".into());
+        assert!(automatic::Target::new(p, "one", &rows).is_none());
+        rows[1].email = None;
+        rows[0].sources = vec!["WSL: Ubuntu".into()];
+        assert!(automatic::Target::new(p, "one", &rows).is_none());
     }
 
     #[test]

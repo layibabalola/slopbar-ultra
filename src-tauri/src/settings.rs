@@ -136,16 +136,24 @@ pub enum DesktopMode {
     Warn,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DesktopRule {
     pub mode: DesktopMode,
     pub guide_after_use: bool,
+    pub switch_after_use: bool,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+impl Default for DesktopRule {
+    fn default() -> Self {
+        Self { mode: DesktopMode::Warn, guide_after_use: false, switch_after_use: true }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(from = "StoredDesktop")]
 pub struct DesktopPreferences {
+    pub codex_switch_after_use: bool,
     pub claude_desktop: DesktopRule,
     pub gemini_desktop: DesktopRule,
     pub codex_restart_reminder: bool,
@@ -159,17 +167,23 @@ struct StoredDesktop {
     claude_desktop: Option<DesktopRule>,
     gemini_desktop: Option<DesktopRule>,
     codex_restart_reminder: Option<bool>,
+    codex_switch_after_use: Option<bool>,
     follow_desktop: bool,
     separate_accounts: bool,
     switch_desktop: bool,
+}
+
+impl Default for DesktopPreferences {
+    fn default() -> Self { StoredDesktop::default().into() }
 }
 
 impl From<StoredDesktop> for DesktopPreferences {
     fn from(stored: StoredDesktop) -> Self {
         let mode = if stored.separate_accounts { DesktopMode::Separate }
             else if stored.follow_desktop { DesktopMode::Follow } else { DesktopMode::Warn };
-        let previous = DesktopRule { mode, guide_after_use: stored.switch_desktop };
+        let previous = DesktopRule { mode, guide_after_use: stored.switch_desktop, switch_after_use: true };
         Self {
+            codex_switch_after_use: stored.codex_switch_after_use.unwrap_or(!stored.separate_accounts),
             claude_desktop: stored.claude_desktop.unwrap_or(previous),
             gemini_desktop: stored.gemini_desktop.unwrap_or(previous),
             codex_restart_reminder: stored.codex_restart_reminder.unwrap_or(stored.switch_desktop && !stored.separate_accounts),
@@ -183,6 +197,14 @@ impl DesktopPreferences {
             Provider::Claude => self.claude_desktop.mode,
             Provider::Gemini => self.gemini_desktop.mode,
             Provider::Codex => DesktopMode::Warn,
+        }
+    }
+
+    pub fn automatic(self, provider: Provider) -> bool {
+        self.mode(provider) != DesktopMode::Separate && match provider {
+            Provider::Claude => self.claude_desktop.switch_after_use,
+            Provider::Gemini => self.gemini_desktop.switch_after_use,
+            Provider::Codex => self.codex_switch_after_use,
         }
     }
 
@@ -485,7 +507,7 @@ pub const LANGUAGES: [&str; 11] = ["auto", "en", "pt", "es", "fr", "de", "it", "
 /// Settings an agent may change; `last_version` is the app's own bookkeeping.
 /// `project_pins` has its own operations (see `pins`). update_settings' schema offers exactly
 /// these (`mcp::settings_patch_schema`), and run_on_machine some of them (`pairing::REMOTE_SETTINGS`).
-pub(crate) const PATCHABLE: [&str; 37] = ["rotate_at", "rotate_grace_minutes", "refresh_minutes", "providers", "language", "launch_at_login", "auto_update", "aliases", "balancer", "notifications", "subscriptions", "presence_folder", "presence_remote", "web_use", "unexpected_min_rise", "crash_records", "auto_connect_monitoring", "auto_connect_new_accounts", "calendar", "switcher_hotkey", "compact_hotkey", "spend", "burn", "phone", "compact_flyout", "compact_suggested", "account_order", "onboarding_dismissed", "native_widget", "wsl_accounts", "signin_window", "account_roster", "share_readings", "claude_desktop", "gemini_desktop", "codex_restart_reminder", "sharing_open_browser"];
+pub(crate) const PATCHABLE: [&str; 38] = ["rotate_at", "rotate_grace_minutes", "refresh_minutes", "providers", "language", "launch_at_login", "auto_update", "aliases", "balancer", "notifications", "subscriptions", "presence_folder", "presence_remote", "web_use", "unexpected_min_rise", "crash_records", "auto_connect_monitoring", "auto_connect_new_accounts", "calendar", "switcher_hotkey", "compact_hotkey", "spend", "burn", "phone", "compact_flyout", "compact_suggested", "account_order", "onboarding_dismissed", "native_widget", "wsl_accounts", "signin_window", "account_roster", "share_readings", "claude_desktop", "gemini_desktop", "codex_restart_reminder", "codex_switch_after_use", "sharing_open_browser"];
 
 /// Modifier names a shortcut may use, as the Settings window writes them.
 const HOTKEY_MODIFIERS: [&str; 4] = ["Ctrl", "Alt", "Shift", "Win"];
@@ -732,6 +754,26 @@ mod patch_tests {
                     assert_eq!(restored.language, "fr");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn use_defaults_on_without_turning_on_follow_or_overriding_separate() {
+        for current in [Settings::default(), serde_json::from_value(json!({
+            "claude_desktop":{"mode":"warn","guide_after_use":false},
+            "gemini_desktop":{"mode":"warn"}, "codex_restart_reminder":false
+        })).unwrap()] {
+            for p in Provider::ALL {
+                assert!(current.desktop.automatic(p));
+                assert_eq!(current.desktop.mode(p), DesktopMode::Warn);
+            }
+            let off = patched(&current, &json!({"claude_desktop":{"switch_after_use":false},
+                "gemini_desktop":{"mode":"separate"}, "codex_switch_after_use":false}), false).unwrap();
+            let saved: Settings = serde_json::from_value(serde_json::to_value(off).unwrap()).unwrap();
+            assert!(Provider::ALL.iter().all(|&p| !saved.desktop.automatic(p)));
+            let mixed = patched(&saved, &json!({"gemini_desktop":{"mode":"warn"}}), false).unwrap();
+            assert!(mixed.desktop.automatic(Provider::Gemini));
+            assert!(!mixed.desktop.automatic(Provider::Claude) && !mixed.desktop.automatic(Provider::Codex));
         }
     }
 

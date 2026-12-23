@@ -33,7 +33,7 @@ Add accounts in **Settings → Accounts**: SlopBar opens the CLI's own sign-in (
 > [!NOTE]
 > **Use** selects the saved CLI login. SlopBar reads it back, checks the next refresh and pauses automatic switching for five minutes. For 45 seconds after a manual Claude switch on Windows, it also watches for the exact previous login or account metadata being written back and can repair each once. Signing out, renewing the login or selecting another account stops that repair.
 >
-> When the Windows CLI and a detected desktop account differ, the flyout and Settings show both. **Guide desktop sign-in after Use** can open Claude Desktop or Antigravity for you to sign in. Gemini CLI and Antigravity have separate sign-ins. Restart running Codex sessions to pick up a shared CLI login. Use does not change a separate ChatGPT session.
+> When the Windows CLI and a detected desktop account differ, the flyout and Settings show both. **Automatically switch desktop account** starts on separately for Claude Desktop, ChatGPT (Codex CLI) and Antigravity (Gemini CLI). This applies to clicking **Use** on Windows. Remote requests, balancing and background account changes never operate desktop controls.
 
 ### Desktop and CLI accounts
 
@@ -43,7 +43,11 @@ In **Settings → Data → Desktop and CLI accounts**, choose a mode separately 
 - **Follow desktop** selects the matching saved Windows CLI login after two consistent readings of a desktop account change. **Use** still changes the CLI directly. Following waits for a new desktop account change, skips ambiguous organizations, expired sign-ins, leased or pinned accounts and newer manual choices, and leaves WSL alone. Signing back into the same desktop account may leave no detectable change. Desktop sign-in cannot renew a separate CLI login.
 - **Keep separate** shows both accounts without a warning. **Use** changes only the CLI. Desktop guidance pauses for that provider and resumes its previous setting when you leave this mode.
 
-Each provider has its own **Guide desktop sign-in after Use** switch. For example, select **Follow desktop** for Claude and **Keep separate** for Gemini. Codex has a separate restart reminder for shared CLI logins. A separate ChatGPT session stays independent.
+The desktop switch runs only after SlopBar verifies the Windows CLI change. It tries to focus or launch the installed app and select a unique matching email in its account menu. When only sign-out is available, it asks before signing out. Complete browser sign-in, account selection and any verification yourself. SlopBar won't close your tabs, copy desktop credentials or force a restart. An unsupported menu, ambiguous account, missing email or locked desktop may require a manual switch. The Windows control names currently recognized are in English.
+
+SlopBar watches for up to 15 minutes. Claude and Antigravity report the last account they used. This does not prove that a login is still valid. A packaged ChatGPT app needs an independent account indication in its visible profile menu. If no account is visible, check the app. A recent confirmed ChatGPT identity is kept in memory for up to 15 minutes. Older shared Codex logins may require restarting Codex.
+
+Turn automatic switching off to use the optional manual sign-in guide or Codex restart reminder instead. **Keep separate** suspends both desktop actions for that provider. **Follow desktop** remains opt-in and acts in the opposite direction.
 
 ### Turning sharing on
 

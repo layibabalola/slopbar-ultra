@@ -278,7 +278,11 @@
           <div class="select"><select id="desktop-claude" aria-describedby="desktop-claude-hint"></select></div>
         </div>
         <div class="row">
-          <div class="title"><label for="guide-claude" data-i18n="switchDesktop"></label><small id="desktop-claude-hint"></small></div>
+          <div class="title"><label for="automatic-claude" data-i18n="automaticDesktop"></label><small id="desktop-claude-hint"></small></div>
+          <input type="checkbox" class="switch" id="automatic-claude" />
+        </div>
+        <div class="row">
+          <label for="guide-claude" data-i18n="switchDesktop"></label>
           <input type="checkbox" class="switch" id="guide-claude" />
         </div>
       </div>
@@ -288,11 +292,19 @@
           <div class="select"><select id="desktop-gemini" aria-describedby="desktop-gemini-hint"></select></div>
         </div>
         <div class="row">
-          <div class="title"><label for="guide-gemini" data-i18n="switchDesktop"></label><small id="desktop-gemini-hint"></small></div>
+          <div class="title"><label for="automatic-gemini" data-i18n="automaticDesktop"></label><small id="desktop-gemini-hint"></small></div>
+          <input type="checkbox" class="switch" id="automatic-gemini" />
+        </div>
+        <div class="row">
+          <label for="guide-gemini" data-i18n="switchDesktop"></label>
           <input type="checkbox" class="switch" id="guide-gemini" />
         </div>
       </div>
       <div class="group">
+        <div class="row">
+          <div class="title"><label for="automatic-codex">Codex CLI · ChatGPT</label><small data-i18n="automaticDesktop"></small><small data-i18n="automaticHint"></small></div>
+          <input type="checkbox" class="switch" id="automatic-codex" aria-label="Codex · ChatGPT" />
+        </div>
         <div class="row">
           <div class="title"><label for="codex-restart" data-i18n="codexReminder"></label><small data-i18n="codexReminderHint"></small></div>
           <input type="checkbox" class="switch" id="codex-restart" />

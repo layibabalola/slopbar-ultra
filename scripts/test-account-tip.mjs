@@ -46,6 +46,10 @@ test("a shared Codex login needs a restart and the Gemini prompt names Antigravi
     accounts: [{ provider, id: "a", active: true, alias: "demo" }],
     desktop: { status }, switched_to_requested: true,
   }, provider, "a");
+  for (const [p, app] of [["codex", "ChatGPT"], ["claude", "Claude Desktop"], ["gemini", "Antigravity"]]) {
+    assert.ok(feedback(p, "switching").includes(app));
+    assert.ok(feedback(p, "sign_in_required").includes(app));
+  }
   assert.match(feedback("codex", "shared"), /Restart the Codex app.*demo/);
   assert.equal(switchFeedback({ accounts: [{ provider: "codex", id: "a", active: true, desktop: true }],
     switched_to_requested: true, desktop: { status: "off" } }, "codex", "a"), "");

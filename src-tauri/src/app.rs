@@ -53,6 +53,8 @@ pub struct AppState {
     pub(crate) usage_index: Mutex<Option<std::sync::Arc<usage_index::Index>>>,
     /// Serialize only local switch writes and their checks, never a network refresh.
     switch_gate: tokio::sync::Mutex<()>,
+    /// At most one pending desktop login per provider, including across repeated Use clicks.
+    desktop_pending: Mutex<HashMap<Provider, desktop_apps::automatic::Pending>>,
     /// When each provider was last switched, manually or automatically.
     pub(crate) last_switch: Mutex<HashMap<Provider, Instant>>,
     /// A graceful switch waiting for Claude Code sessions to wrap up (see `wind_down`).
@@ -604,21 +606,22 @@ async fn export_diagnostics(app: AppHandle) -> Result<String, String> {
 }
 
 /// The UI and agents use the same verified switch and cooldown.
-async fn agent_switch(app: &AppHandle, provider: Provider, id: String) -> Result<serde_json::Value, String> {
+async fn agent_switch(app: &AppHandle, provider: Provider, id: String, local_use: bool) -> Result<serde_json::Value, String> {
     // A saved CLI sign-in that had ended before the switch: the CLI stops until it signs in again.
     let ended_at = app.state::<AppState>().snapshot.lock().unwrap().accounts.iter()
         .find(|a| a.provider == provider && a.id == id && !a.active)
         .and_then(|a| a.cli_ends_at).filter(|t| *t <= chrono::Utc::now());
     let started = Instant::now();
     let event = switch_to(app, provider, id.clone(), SwitchOrigin::Use).await?;
-    let desktop = switch_desktop(app, provider, &id).await;
     // A refresh tells whether the switch held; one that gave up waiting cannot tell (null).
     let refreshed = refresh_within(app).await;
     let held = refresh_wait::switch_held(refreshed.as_ref(), provider, &id);
     let snapshot = refreshed.unwrap_or_else(|| app.state::<AppState>().snapshot.lock().unwrap().clone());
     let mut result = serde_json::to_value(snapshot).map_err(|e| e.to_string())?;
     result["switched_to_requested"] = held.into();
-    result["desktop"] = serde_json::to_value(desktop).map_err(|e| e.to_string())?;
+    result["desktop"] = serde_json::to_value(if held == Some(true) && ended_at.is_none() {
+        switch_desktop(app, provider, &id, event.generation, local_use).await
+    } else { desktop_apps::DesktopSwitch::Off }).map_err(|e| e.to_string())?;
     app.state::<AppState>().diagnostics.record(Some(provider), Some(&id), diagnostics::Event::Action {
         action: diagnostics::Action::SwitchVerification,
         code: match held { Some(true) => diagnostics::Code::Ok, Some(false) => diagnostics::Code::WrongAccount, None => diagnostics::Code::Uncertain },
@@ -647,15 +650,70 @@ fn desktop_guide(provider: Provider) -> &'static std::sync::atomic::AtomicU64 {
     }
 }
 
-/// After a manual switch to `id`: moves this machine's desktop app onto it too, when the user
-/// turned that on, by the only supported means (see `desktop_apps`). Claude Desktop is opened for
-/// the user to sign in with the named account and watched until it reports it; the Codex app
-/// already shares the switched sign-in and only needs a restart, which is left to the user.
-async fn switch_desktop(app: &AppHandle, provider: Provider, id: &str) -> desktop_apps::DesktopSwitch {
+/// Only the interactive Use command may drive an app. Agent and background switches
+/// never invoke desktop controls. A new switch invalidates the worker under switch_gate.
+fn automatic_desktop(app: &AppHandle, provider: Provider, id: &str, generation: u64) -> desktop_apps::DesktopSwitch {
+    use desktop_apps::{automatic::{self, Outcome, Target}, DesktopSwitch};
+    let state = app.state::<AppState>();
+    let Some(target) = Target::new(provider, id, &state.snapshot.lock().unwrap().accounts) else {
+        return DesktopSwitch::SignInRequired;
+    };
+    if provider != Provider::Codex && state.snapshot.lock().unwrap().accounts.iter().any(|a| a.provider == provider && a.id == id && a.desktop) { return DesktopSwitch::Already; }
+    if state.sign_in_open() || desktop_shown().is_err() { return DesktopSwitch::SignInRequired; }
+    let watcher = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = watcher.state::<AppState>();
+        let current = || {
+            if desktop_guide(provider).load(std::sync::atomic::Ordering::SeqCst) != generation { return false; }
+            if !state.settings.lock().unwrap().desktop.automatic(provider) { return false; }
+            state.snapshot.lock().unwrap().accounts.iter().any(|a| a.provider == provider && a.active && a.id == target.id)
+        };
+        let notify = |key: &str| {
+            let lang = crate::i18n::resolve(&state.settings.lock().unwrap().language);
+            let name = if provider == Provider::Codex { "ChatGPT" } else { desktop_apps::app_name(provider) };
+            let title = crate::i18n::t(&lang, key, &[("app", name), ("name", &target.email)]);
+            let _ = watcher.emit("desktop-use-status", serde_json::json!({
+                "provider": provider, "id": &target.id, "message": &title,
+            }));
+            let _ = crate::notify::notify(watcher.clone(), title, String::new(), None, None);
+        };
+        if !current() { return; }
+        let start = Instant::now();
+        let pending = || state.desktop_pending.lock().unwrap();
+        let mut verified = target.reported();
+        if !verified && pending().entry(provider).or_default().begin(start) {
+            let outcome = automatic::run(&target, &|| current() && !state.sign_in_open());
+            if !current() { return; }
+            verified = outcome == Outcome::Verified;
+            if outcome == Outcome::Manual { pending().remove(&provider); }
+        }
+        let mut prompted = false;
+        while current() && start.elapsed() < desktop_apps::GUIDE_FOR {
+            if verified || target.reported() || (provider == Provider::Codex && automatic::confirmed(&target)) {
+                if !current() { return; }
+                pending().remove(&provider);
+                if provider == Provider::Codex { desktop_apps::remember_chatgpt(&target.email); }
+                notify("desktopGuideDone");
+                let refresh = watcher.clone();
+                tauri::async_runtime::spawn(async move { do_refresh(&refresh).await; });
+                return;
+            }
+            if !prompted && start.elapsed() >= desktop_apps::GUIDE_EVERY { notify("desktopConfirm"); prompted = true; }
+            std::thread::sleep(desktop_apps::GUIDE_EVERY);
+        }
+        if current() { pending().remove(&provider); notify("desktopConfirm"); }
+    });
+    DesktopSwitch::Switching
+}
+
+async fn switch_desktop(app: &AppHandle, provider: Provider, id: &str, generation: u64, local_use: bool) -> desktop_apps::DesktopSwitch {
     use desktop_apps::{DesktopSwitch, Signed};
     let settings = app.state::<AppState>().settings.lock().unwrap().clone();
     let guide = desktop_guide(provider);
-    let generation = guide.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    if guide.load(std::sync::atomic::Ordering::SeqCst) != generation { return DesktopSwitch::Off; }
+    if local_use && settings.desktop.automatic(provider) {
+        return automatic_desktop(app, provider, id, generation);
+    }
     if !settings.desktop.guide(provider) {
         return DesktopSwitch::Off;
     }
@@ -664,8 +722,9 @@ async fn switch_desktop(app: &AppHandle, provider: Provider, id: &str) -> deskto
     let lang = crate::i18n::resolve(&settings.language);
     let name = account_label(app, provider, id).unwrap_or_else(|| crate::i18n::t(&lang, "unknownAccount", &[]));
     match apps.get(provider) {
+        None if provider == Provider::Codex && apps.codex_elsewhere => DesktopSwitch::SignInRequired,
         None => DesktopSwitch::NotInstalled,
-        Some(Signed::SharesCli) => {
+        Some(Signed::SharesCli | Signed::ChatGptEmail(_)) => {
             let _ = crate::notify::notify(app.clone(), crate::i18n::t(&lang, "codexRestartTitle", &[("name", &name)]),
                 crate::i18n::t(&lang, "codexRestartBody", &[("name", &name)]), None, None);
             DesktopSwitch::Shared
@@ -830,7 +889,7 @@ async fn door_call(app: AppHandle, request: door::Request) -> Result<serde_json:
             Ok(serde_json::json!({ "phase": setup.phase, "error": setup.error, "state": setup.link.as_deref().and_then(sharing_setup::state_of) }))
         }
         R::SharingTunnel { host, state, close } => sharing_tunnel(&app, host, state, close).await,
-        R::SwitchAccount { provider, id } => agent_switch(&app, provider, id).await,
+        R::SwitchAccount { provider, id } => agent_switch(&app, provider, id, false).await,
         R::GetHeadroom { provider, id } => {
             let state = app.state::<AppState>();
             let snapshot = state.snapshot.lock().unwrap().clone();
@@ -860,7 +919,7 @@ async fn door_call(app: AppHandle, request: door::Request) -> Result<serde_json:
             result["summary"] = format!("{}{}", rec.summary, headroom::shared_note(&rec)).into();
             result["switched"] = false.into();
             if let (true, headroom::Action::Switch, Some(id)) = (switch, rec.action, rec.recommended.clone()) {
-                let done = agent_switch(&app, provider, id).await?;
+                let done = agent_switch(&app, provider, id, false).await?;
                 result["switched"] = true.into();
                 result["switched_to_requested"] = done["switched_to_requested"].clone();
             }
@@ -1127,6 +1186,8 @@ async fn rescan_wsl(app: AppHandle) -> Snapshot {
 
 #[derive(Clone, Serialize)]
 struct Switched {
+    #[serde(skip)]
+    generation: u64,
     provider: Provider,
     from: Option<String>,
     to: Option<String>,
@@ -1218,6 +1279,7 @@ async fn switch_to(app: &AppHandle, provider: Provider, id: String, origin: Swit
         action,
         code: diagnostics::Code::from_error(result.as_ref().err().map(String::as_str)), elapsed_ms: diagnostics::millis(started) });
     let check = result?;
+    let generation = desktop_guide(provider).fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
     let stamp = Instant::now();
     state.last_switch.lock().unwrap().insert(provider, stamp);
     if !auto && provider == Provider::Claude {
@@ -1230,6 +1292,7 @@ async fn switch_to(app: &AppHandle, provider: Provider, id: String, origin: Swit
     // The account left behind gets its project profile back at once, not at the next refresh.
     sync_pins(app, None).await;
     let event = Switched {
+        generation,
         provider,
         from: from.and_then(|f| account_label(app, provider, &f)),
         to: account_label(app, provider, &id),
@@ -1281,7 +1344,7 @@ fn watch_use(app: AppHandle, id: String, stamp: Instant, mut check: accounts::Sw
 
 #[tauri::command]
 async fn switch_account(app: AppHandle, provider: Provider, id: String) -> Result<serde_json::Value, String> {
-    agent_switch(&app, provider, id).await
+    agent_switch(&app, provider, id, true).await
 }
 
 /// Opens a terminal running the CLI's own sign-in; the account appears once it finishes.
@@ -4292,7 +4355,8 @@ fn store_settings(app: &AppHandle, held: tokio::sync::MutexGuard<'_, ()>, settin
     diagnostics::set_crash_records(settings.crash_records);
     let previous = std::mem::replace(&mut *app.state::<AppState>().settings.lock().unwrap(), settings.clone());
     for provider in Provider::ALL {
-        if previous.desktop.guide(provider) && !settings.desktop.guide(provider) {
+        if (previous.desktop.guide(provider) && !settings.desktop.guide(provider))
+            || (previous.desktop.automatic(provider) && !settings.desktop.automatic(provider)) {
             desktop_guide(provider).fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
     }
@@ -6457,6 +6521,7 @@ pub fn run() {
         account_operations: monitoring::Operations::default(),
         sign_ins: monitoring::SignIns::default(),
         switch_gate: tokio::sync::Mutex::new(()),
+        desktop_pending: Mutex::default(),
         last_switch: Mutex::default(),
         wind_down: Mutex::default(),
         recent: Mutex::default(),

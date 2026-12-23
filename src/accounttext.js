@@ -22,6 +22,10 @@ export function switchFeedback(reply, provider, id) {
   if (reply.cli_signin_ended_at) return t("cliSignInEnded");
   if (reply.switched_to_requested !== true || !account?.active) return t("switch_unverified");
   const name = account.alias || account.email || t("unknownAccount");
+  if (["switching", "sign_in_required"].includes(reply.desktop?.status)) {
+    const app = { claude: "Claude Desktop", codex: "ChatGPT", gemini: "Antigravity" }[provider];
+    return t(reply.desktop.status === "switching" ? "desktopChecking" : "desktopConfirm", { app, name: account.email || name });
+  }
   if (account.seats) return seatsText(account).chip ? seatsText(account).line : "";
   if (provider === "codex" && reply.desktop?.status === "shared") {
     return t("codexRestartTitle", { name });

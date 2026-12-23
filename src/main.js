@@ -114,6 +114,7 @@ listen("account-switched", ({ payload: s }) => {
 });
 
 let switching = false;
+listen("desktop-use-status", ({ payload }) => showToast(payload.message));
 listen("switch-not-held", ({ payload }) => showToast(PROVIDER_NAME[payload] + " · " + t("switch_not_held")));
 
 function renderCompact(snap) {

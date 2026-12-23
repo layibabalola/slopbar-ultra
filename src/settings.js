@@ -209,6 +209,10 @@ function useNotice(provider, text) {
   if (settings) renderAccounts();
   if (text) $(`use-notice-${provider}`)?.scrollIntoView({ block: "nearest" });
 }
+listen("desktop-use-status", ({ payload }) => {
+  if (snapshot?.accounts.some(a => a.provider === payload.provider && a.id === payload.id && a.active))
+    useNotice(payload.provider, payload.message);
+});
 listen("switch-not-held", ({ payload }) => useNotice(payload, t("switch_not_held")));
 
 function renderAccounts() {
@@ -313,7 +317,7 @@ $("accounts").addEventListener("click", async (e) => {
       snapshot = await invoke("switch_account", { provider, id });
       // The provider banner follows live drift and clears as soon as the desktop catches up.
       const mismatch = snapshot.accounts.some(a => a.provider === provider && a.id === id && a.seats);
-      useNotice(provider, mismatch && snapshot.switched_to_requested && !snapshot.cli_signin_ended_at
+      useNotice(provider, mismatch && !snapshot.desktop?.status && snapshot.switched_to_requested && !snapshot.cli_signin_ended_at
         ? "" : switchFeedback(snapshot, provider, id));
     } catch (err) {
       snapshot = await invoke("get_usage").catch(() => snapshot);
@@ -1010,10 +1014,16 @@ async function render() {
     selector.replaceChildren(...["warn", "follow", "separate"].map(key => new Option(t("desktop_" + key), key)));
     selector.value = mode;
     const guide = $("guide-" + p);
+    const automatic = $("automatic-" + p);
+    automatic.disabled = mode === "separate";
+    automatic.checked = !automatic.disabled && rule.switch_after_use !== false;
+    guide.closest(".row").hidden = automatic.checked || automatic.disabled;
     guide.disabled = mode === "separate";
     guide.checked = !guide.disabled && !!rule.guide_after_use;
-    $("desktop-" + p + "-hint").textContent = t("desktop_" + mode + "Hint");
+    $("desktop-" + p + "-hint").textContent = [t("desktop_" + mode + "Hint"), automatic.checked ? t("automaticHint") : ""].filter(Boolean).join(" ");
   }
+  $("automatic-codex").checked = settings.codex_switch_after_use !== false;
+  $("codex-restart").closest(".row").hidden = $("automatic-codex").checked;
   $("codex-restart").checked = !!settings.codex_restart_reminder;
   $("sharing-open-browser").checked = settings.sharing_open_browser;
   $("compact-flyout").checked = settings.compact_flyout;
@@ -1072,8 +1082,10 @@ for (const p of ["claude", "gemini"]) {
   const key = p + "_desktop";
   const change = patch => update({ [key]: { ...settings[key], ...patch } });
   $("desktop-" + p).addEventListener("change", e => change({ mode: e.target.value }));
+  $("automatic-" + p).addEventListener("change", e => change({ switch_after_use: e.target.checked }));
   $("guide-" + p).addEventListener("change", e => change({ guide_after_use: e.target.checked }));
 }
+$("automatic-codex").addEventListener("change", e => update({ codex_switch_after_use: e.target.checked }));
 $("codex-restart").addEventListener("change", e => update({ codex_restart_reminder: e.target.checked }));
 $("sharing-open-browser").addEventListener("change", (e) => update({ sharing_open_browser: e.target.checked }));
 $("wsl-accounts").addEventListener("change", (e) => update({ wsl_accounts: e.target.value }));
