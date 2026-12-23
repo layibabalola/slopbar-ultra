@@ -49,10 +49,18 @@ async function setup(page, label) {
     window.__TAURI__ = {
       core: { invoke: async (command, args) => {
         window.testCalls.push({ command, args });
+        if (command === 'peer_sign_ins') return [];
+        if (command === 'bulk_status') return { to_connect: [], lapsed: { remove: [], in_use: [] }, connecting: null, sign_in: [], signin_profiles: 0, other_computers: 0 };
+        if (command === 'list_project_pins') return { pins: [], launcher: null };
+        if (command === 'usage_reporting') {
+          if (typeof args?.enabled === 'boolean') window.reporting = args.enabled ? 'on' : 'off';
+          return window.reporting ?? 'on';
+        }
         if (command === 'get_usage' || command === 'refresh') return data;
         if (command === 'disconnect_monitoring') return { snapshot: data, revoked: true };
         if (command === 'export_diagnostics') { if (window.testExportFail) throw new Error('PRIVATE-export-error'); return 'C:\\test\\SlopBar-Diagnostics.json'; }
         if (command === 'get_settings') return { providers: { claude: true, codex: true }, language: 'en', aliases: {}, refresh_minutes: 5, launch_at_login: false, auto_update: true,
+          phone: { enabled: false, url: null, token: false, kinds: {} },
           notifications: { usage: true, resets: true, switches: true }, balancer: { claude: { auto: false, threshold: 90 }, codex: { auto: false, threshold: 90 } } };
         if (command === 'system_locale') return 'en-US';
         if (command === 'taskbar_theme') return 'dark';
@@ -73,7 +81,7 @@ async function setup(page, label) {
   const errors = [];
   try {
     const settings = await browser.newPage({ viewport: { width: 1000, height: 850 } });
-    settings.on('pageerror', err => errors.push(String(err)));
+    settings.on('pageerror', err => errors.push(err.stack));
     await setup(settings, 'settings');
     await settings.goto(base + '/settings.html');
     await settings.locator('[data-key="claude:inactive:org"] [data-monitor]').waitFor();
@@ -175,10 +183,30 @@ async function setup(page, label) {
     assert.match(await settings.locator('#add-hint').innerText(), /Finish the monitoring sign-in/);
     const called = await settings.evaluate(() => window.testCalls.filter(c => c.command === 'connect_monitoring' || c.command === 'switch_account'));
     assert.deepEqual(called, [{ command: 'connect_monitoring', args: { provider: 'claude', id: 'inactive:org' } }]);
+    settings.once('dialog', async dialog => {
+      if (dialog.type() === 'confirm' && dialog.message().startsWith('Disconnect monitoring for connected@example.invalid?')) await dialog.accept();
+      else await dialog.dismiss();
+    });
     await settings.locator('[data-key="claude:connected:org"] [data-disconnect]').click();
     assert.match(await settings.locator('#add-hint').innerText(), /session revoked/);
     assert.deepEqual(await settings.evaluate(() => window.testCalls.filter(c => c.command === 'disconnect_monitoring')), [{ command: 'disconnect_monitoring', args: { provider: 'claude', id: 'connected:org' } }]);
     await settings.locator('[data-page="general"]').click();
+    const reporting = settings.locator('#anonymous-reporting');
+    assert.equal(await reporting.isChecked(), true);
+    await reporting.uncheck();
+    assert.equal(await settings.evaluate(() => window.reporting), 'off');
+    assert.equal(await reporting.isChecked(), false);
+    assert.equal(await settings.evaluate(() => window.testCalls.some(c => c.command === 'save_settings' && 'reporting' in c.args.settings)), false);
+    await reporting.check();
+    assert.equal(await settings.evaluate(() => window.reporting), 'on');
+    const excluded = await browser.newPage();
+    await setup(excluded, 'settings');
+    await excluded.addInitScript(() => { window.reporting = 'excluded'; });
+    await excluded.goto(base + '/settings.html');
+    await excluded.locator('[data-page="general"]').click();
+    await excluded.locator('#anonymous-reporting:disabled').waitFor();
+    assert.match(await excluded.locator('#anonymous-detail').innerText(), /excluded/i);
+    await excluded.close();
     await settings.locator('#export-diagnostics').click();
     assert.match(await settings.locator('#diagnostics-status').innerText(), /Diagnostics saved: C:\\test\\SlopBar-Diagnostics.json/);
     await settings.evaluate(() => { window.testExportFail = true; });
@@ -190,6 +218,7 @@ async function setup(page, label) {
       for (let i = 0; i < 25; i++) window.dispatchEvent(new ErrorEvent('error', { message: 'PRIVATE-message', filename: 'https://PRIVATE-url/token', error: new TypeError('PRIVATE-secret'), lineno: 42, colno: 3 }));
     });
     const frontend = await settings.evaluate(() => window.testCalls.filter(c => c.command === 'record_frontend_error'));
+    assert.deepEqual(errors, []);
     assert.equal(frontend.length, 20);
     assert.deepEqual(frontend[0].args, { surface: 'settings', kind: 'type_error', line: 42, column: 3 });
     assert.doesNotMatch(JSON.stringify(frontend), /PRIVATE/);
@@ -203,6 +232,7 @@ async function setup(page, label) {
     await setup(panel, 'panel');
     await panel.goto(base + '/index.html');
     await panel.locator('button.monitor').first().waitFor();
+    await panel.evaluate(() => window.testEmit('panel-visible', true));
     assert.match(await panel.locator('[data-key="codex:reconnect:org"] .reset-grant').innerText(), /type unknown[\s\S]*usable now/);
     const inactive = panel.locator('[data-key="claude:inactive:org"]');
     assert.match(await inactive.innerText(), /Last confirmed 2h ago/);
@@ -217,6 +247,8 @@ async function setup(page, label) {
     assert.equal(await panelIdle.locator('.win .reset').count(), 2);
     await panel.evaluate(s => window.testEmit('usage-updated', s), data);
     await runResetScheduleMatrix(settings, panel, data);
+    // Respect the flyout’s one-second click guard after the matrix reorders rows.
+    await panel.waitForTimeout(1050);
     await inactive.locator('button.monitor').click();
     assert.equal(await panel.locator('#panel-notice').isVisible(), true);
     await panel.evaluate(() => window.testEmit('monitoring-login', { error: 'monitor_wrong_account' }));

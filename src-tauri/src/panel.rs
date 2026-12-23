@@ -379,6 +379,7 @@ fn show(app: &AppHandle) {
     set_webview_visible(&win, true);
     let _ = win.set_focus();
     let _ = app.emit("panel-visible", true);
+    crate::anonymous_usage::activity(app);
 }
 
 fn hide(app: &AppHandle) {

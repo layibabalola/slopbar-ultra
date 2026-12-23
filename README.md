@@ -4,6 +4,8 @@
 
 # SlopBar Ultra
 
+**SlopBar Ultra privacy** • Windows Ultra releases include default-on [anonymous usage reporting](reporting/README.md). To turn it off, open **Settings → General → Anonymous usage reporting**. Only the UTC day and two first-use flags are sent, at most once per active day. Your accounts and usage readings are never sent to this counter.
+
 Your Claude Code and Codex plan limits, right in the Windows taskbar, next to the clock.
 
 <!-- TODO: screenshot of the taskbar widget and its flyout -->

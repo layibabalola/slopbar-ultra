@@ -975,6 +975,7 @@ async function render() {
   $("signin-window").innerHTML = ["profile", "private", "system"].map((v) => `<option value="${v}">${t(`signinWindow_${v}`)}</option>`).join("");
   $("signin-window").value = settings.signin_window ?? "profile";
   $("startup").checked = settings.launch_at_login;
+  renderReporting();
   $("auto-update").checked = updatesEnabled && settings.auto_update;
   $("auto-update").disabled = !updatesEnabled;
   for (const kind of NOTIFY_KINDS) $(`notify-${kind}`).checked = settings.notifications[kind];
@@ -1020,6 +1021,29 @@ $("language").addEventListener("change", (e) => update({ language: e.target.valu
 $("refresh").addEventListener("change", (e) => update({ refresh_minutes: Number(e.target.value) }));
 $("claude").addEventListener("change", (e) => update({ providers: { ...settings.providers, claude: e.target.checked } }));
 $("codex").addEventListener("change", (e) => update({ providers: { ...settings.providers, codex: e.target.checked } }));
+// This choice belongs to one installation. Never save or synchronize it as a regular setting.
+let reporting;
+function renderReporting() {
+  const toggle = $("anonymous-reporting");
+  $("anonymous-group").hidden = !reporting || reporting === "unavailable";
+  toggle.checked = reporting === "on";
+  toggle.disabled = !["on", "off"].includes(reporting);
+  $("anonymous-detail").textContent = t(reporting === "excluded" ? "anonymousExcluded" :
+    reporting === "error" ? "anonymousError" : "anonymousHint");
+}
+$("anonymous-reporting").addEventListener("change", async event => {
+  event.target.disabled = true;
+  try { reporting = await invoke("usage_reporting", { enabled: event.target.checked }); }
+  catch { reporting = "error"; }
+  renderReporting();
+});
+let lastAction = 0;
+function settingsInteraction(event) {
+  if (event.target.closest?.("#anonymous-group") || !event.isTrusted || reporting !== "on" || Date.now() - lastAction < 60000) return;
+  lastAction = Date.now();
+  invoke("settings_interaction").catch(() => {});
+}
+for (const name of ["pointerdown", "keydown"]) document.addEventListener(name, settingsInteraction);
 $("startup").addEventListener("change", (e) => update({ launch_at_login: e.target.checked }));
 $("auto-update").addEventListener("change", (e) => update({ auto_update: e.target.checked }));
 $("export-diagnostics").addEventListener("click", async () => {
@@ -1933,6 +1957,7 @@ try { setSystemLocale(await invoke("system_locale")); } catch {}
 try { setThisMachine(await invoke("this_machine")); } catch {}
 settings = await invoke("get_settings");
 updatesEnabled = await invoke("updates_enabled");
+reporting = await invoke("usage_reporting").catch(() => "error");
 snapshot = await invoke("get_usage");
 trails = await invoke("get_sparklines").catch(() => ({})) ?? {};
 await render();

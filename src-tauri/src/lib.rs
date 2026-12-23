@@ -93,6 +93,8 @@ mod updates;
 #[cfg(feature = "desktop")]
 mod app;
 #[cfg(feature = "desktop")]
+mod anonymous_usage;
+#[cfg(feature = "desktop")]
 pub use app::run;
 #[cfg(feature = "desktop")]
 pub(crate) use app::AppState;

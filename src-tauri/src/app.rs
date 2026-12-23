@@ -3392,6 +3392,7 @@ fn show_switcher(app: &AppHandle, w: &tauri::WebviewWindow) {
     let _ = w.show();
     let _ = w.set_focus();
     let _ = app.emit_to(SWITCHER_LABEL, "switcher-open", ());
+    crate::anonymous_usage::activity(app);
 }
 
 /// Shows the switcher in the middle of the screen, or hides it when it is open (the shortcut).
@@ -3687,6 +3688,18 @@ fn store_settings(app: &AppHandle, held: tokio::sync::MutexGuard<'_, ()>, settin
     let refresh = state.sharing.saved(&previous, &settings);
     drop(held);
     Ok(refresh)
+}
+
+/// Machine-local privacy preference, never exposed through the agent settings API.
+#[tauri::command]
+fn usage_reporting(app: AppHandle, window: tauri::WebviewWindow, enabled: Option<bool>) -> Result<crate::anonymous_usage::Status, ()> {
+    if window.label() != SETTINGS_LABEL { return Err(()); }
+    crate::anonymous_usage::status(&app, enabled)
+}
+
+#[tauri::command]
+fn settings_interaction(app: AppHandle, window: tauri::WebviewWindow) {
+    if window.label() == SETTINGS_LABEL { crate::anonymous_usage::activity(&app); }
 }
 
 /// Shows Settings, on `page` when given (the flyout's health badge opens Health).
@@ -5899,6 +5912,8 @@ pub fn run() {
             None,
         ))
         .invoke_handler(tauri::generate_handler![
+            usage_reporting,
+            settings_interaction,
             plan_sign_in_everywhere,
             start_sign_in_everywhere,
             take_everywhere_ask,
