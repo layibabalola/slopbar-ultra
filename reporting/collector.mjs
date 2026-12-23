@@ -1,7 +1,6 @@
 // Same module shipped in the Sites Worker. No request logs, IDs or public reads.
 export const upsert = 'INSERT INTO activity (period, starts, installations) VALUES (?, ?, 1) ' +
   'ON CONFLICT(period, starts) DO UPDATE SET installations=installations+1';
-export const trim = 'DELETE FROM activity WHERE starts < ?';
 
 export async function collect(request, db, now = new Date()) {
   const reply = status => new Response(null, { status, headers: {'Cache-Control': 'no-store'} });
@@ -18,7 +17,7 @@ export async function collect(request, db, now = new Date()) {
     const month = day.slice(0,7) + '-01';
     if ((monday === day && body[11] !== '1') || (month === day && body[13] !== '1')) return reply(400);
     const count = (period, start) => db.prepare(upsert).bind(period, start);
-    const statements = [db.prepare(trim).bind(back(89)), count('day', day)];
+    const statements = [count('day', day)];
     if (body[11] === '1') statements.push(count('week', monday));
     if (body[13] === '1') statements.push(count('month', month));
     await db.batch(statements);

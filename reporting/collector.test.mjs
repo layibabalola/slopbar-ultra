@@ -41,7 +41,7 @@ test('two profiles today, one returning tomorrow, only three aggregate columns',
     ['month','2026-12-01',2],['week','2026-12-21',2],['day','2026-12-23',2],['day','2026-12-24',1]
   ]);
 });
-test('transaction rollback, maintenance after interruption and bounded repeated writes',async t=>{
+test('failed transactions roll back and complete years survive new and repeated writes',async t=>{
   const db=fixture(t);
   const send=d=>collect(make(d.toISOString().slice(0,10)+',1,1'),db,d);
   await send(date);
@@ -49,8 +49,15 @@ test('transaction rollback, maintenance after interruption and bounded repeated 
   assert.equal((await send(new Date('2027-04-04'))).status,503);
   assert.equal(db.rows().length,3);
   db.interrupt=false;
-  for(let n=1;n<=400;n++) assert.equal((await send(new Date(+date+n*86400000))).status,204);
-  assert.equal(db.rows().filter(r=>r.period==='day').length,90);
-  assert.ok(db.rows().length<=107);
-  assert.ok(db.rows().every(r=>r.starts>=new Date(+date+311*86400000).toISOString().slice(0,10)));
+  for(let n=1;n<=800;n++) assert.equal((await send(new Date(+date+n*86400000))).status,204);
+  const rows=db.rows();
+  assert.equal(rows.filter(r=>r.period==='day').length,801);
+  assert.equal(rows.filter(r=>r.period==='week').length,115);
+  assert.equal(rows.filter(r=>r.period==='month').length,28);
+  const first=rows.filter(r=>r.starts<'2027-01-01');
+  assert.equal(first.length,12);
+  assert.equal(first.find(r=>r.period==='month').installations,9);
+  await send(new Date(+date+800*86400000));
+  assert.equal(db.rows().length,rows.length);
+  assert.deepEqual(db.rows().filter(r=>r.starts<'2027-01-01'),first);
 });
