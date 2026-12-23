@@ -27,7 +27,9 @@ const config=name=>{
 };
 const secret=randomBytes(32).toString('base64url');
 const verifier=createHash('sha256').update(secret).digest('hex');
-const basic={...config('private'),name:'basic',bindings:{OWNER_VERIFIER:verifier}};
+const feedKey=randomBytes(32).toString('hex');
+const basic={...config('private'),name:'basic',bindings:{OWNER_VERIFIER:verifier,
+  MAIL_FEED_VERIFIER:createHash('sha256').update(feedKey).digest('hex')}};
 const mf=new Miniflare({host:'127.0.0.1',workers:[config('public'),config('private'),basic],d1Persist:false});
 try{
  const db=await mf.getD1Database('DB','public');
@@ -61,6 +63,25 @@ try{
  assert.equal(exportResponse.status,200);
  assert.match(await exportResponse.text(),/day,\d{4}-\d\d-\d\d,2/);
  const passwordWorker=await mf.getWorker('basic');
+ const feed=origin+'/capacity-mail';
+ const bearer=key=>({headers:{Authorization:'Bearer '+key}});
+ assert.equal((await pub.fetch(feed,bearer(feedKey))).status,404);
+ assert.equal((await priv.fetch(feed,bearer(feedKey))).status,404);
+ assert.equal((await passwordWorker.fetch(feed)).status,404);
+ assert.equal((await passwordWorker.fetch(feed,bearer('f'.repeat(64)))).status,404);
+ assert.equal((await passwordWorker.fetch(feed+'?export=csv',bearer(feedKey))).status,404);
+ assert.equal((await passwordWorker.fetch(feed,{...bearer(feedKey),method:'POST'})).status,404);
+ assert.equal((await passwordWorker.fetch(origin+'/dashboard',bearer(feedKey))).status,401);
+ assert.equal((await passwordWorker.fetch(origin+'/dashboard?export=csv',bearer(feedKey))).status,401);
+ const json=await passwordWorker.fetch(feed,bearer(feedKey));
+ assert.equal(json.status,200);
+ assert.equal(json.headers.get('cache-control'),'private, no-store');
+ const data=await json.json();
+ assert.deepEqual(Object.keys(data),['asOf','values']);
+ assert.deepEqual(data.values.map(v=>v.key),['requests','writes','reads','bytes']);
+ assert.ok(data.values[3].used>0);
+ assert.equal(data.values[0].used,null);
+ assert.doesNotMatch(JSON.stringify(data),/installations|email|verifier/i);
  for (const route of ['/dashboard','/dashboard?export=csv','/dashboard?capacity=1']){
    const auth=value=>({headers:{authorization:'Basic '+btoa('owner:'+value)}});
    const anon=await passwordWorker.fetch(origin+route);

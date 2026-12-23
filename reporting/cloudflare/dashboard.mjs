@@ -1,5 +1,5 @@
 import { isOwner, passwordAccepted, passwordMode } from './access.mjs';
-import { capacity } from './capacity.mjs';
+import { activityBytes, capacity } from './capacity.mjs';
 const launch = '2026-12-23';
 const dayMs = 86400000;
 const iso = d => new Date(d).toISOString().slice(0, 10);
@@ -79,13 +79,7 @@ export async function dashboard(request, env, html, now=new Date(), authorize=is
   const url=new URL(request.url);
   const exportCsv=url.searchParams.get('export')==='csv';
   if(!exportCsv && url.searchParams.get('capacity')==='1'){
-    let bytes;
-    try {
-      const row=await env.DB.prepare('SELECT installations FROM activity WHERE period=? AND starts=?')
-        .bind('day',iso(now)).all();
-      if(row.success) bytes=row.meta?.size_after;
-    } catch { /* Account metrics remain useful even when D1 refuses queries. */ }
-    return reply(await capacity(env,now,bytes),200);
+    return reply(await capacity(env,now,await activityBytes(env,now)),200);
   }
   try {
     const sql='SELECT period, starts, installations FROM combined_activity';

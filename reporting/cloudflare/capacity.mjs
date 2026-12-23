@@ -23,6 +23,15 @@ export async function query(binding,sql,params) {
   finally { clearTimeout(timer); }
 }
 
+export async function activityBytes(env,now){
+  try{
+    const row=await env.DB.prepare('SELECT installations FROM activity WHERE period=? AND starts=?')
+      .bind('day',now.toISOString().slice(0,10)).all();
+    if(row.success)return row.meta?.size_after;
+  }catch{ /* Account metrics remain useful even when D1 refuses queries. */ }
+  return null;
+}
+
 export async function dailyUsage(env,now) {
   const day=now.toISOString().slice(0,10), start=day+'T00:00:00.000Z';
   const [worker,db]=await Promise.all([query(env.METRICS,requests,{start}),query(env.METRICS,rows,{start})]);
