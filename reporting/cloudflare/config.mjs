@@ -19,3 +19,11 @@ for (const service of ['public','private']) {
   if(service==='private' && issuer) config.vars={ACCESS_ISSUER:issuer, ACCESS_AUD:audience};
   writeFileSync(new URL('wrangler.local.'+service+'.jsonc',import.meta.url),JSON.stringify(config,null,2)+'\n');
 }
+const monitor={
+  name:'slopbar-ultra-capacity',main:'monitor.mjs',compatibility_date:'2026-03-01',
+  workers_dev:false,preview_urls:false,observability:{enabled:false},
+  triggers:{crons:['* * * * *']},vars:{DATABASE_ID:database},
+  analytics:{binding:'METRICS'},
+  analytics_engine_datasets:[{binding:'SIGNAL',dataset:'slopbar_capacity'}]
+};
+writeFileSync(new URL('wrangler.local.monitor.jsonc',import.meta.url),JSON.stringify(monitor,null,2)+'\n');

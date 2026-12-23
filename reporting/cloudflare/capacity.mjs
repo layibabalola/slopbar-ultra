@@ -1,7 +1,7 @@
-// Account-wide Cloudflare Analytics SQL. No visitor dimensions or stored snapshots.
+// Account-wide Cloudflare Analytics SQL. No visitor dimensions.
 const requests = 'SELECT COUNT(*) AS requests FROM events.workersInvocations WHERE timestamp >= $start';
 const rows = 'SELECT SUM(rowsRead) AS reads, SUM(rowsWritten) AS writes FROM events.d1Queries WHERE timestamp >= $start';
-const limits = [
+export const limits = [
   ['requests','Worker requests',100_000],
   ['writes','D1 rows written',100_000],
   ['reads','D1 rows read',5_000_000],
@@ -10,12 +10,12 @@ const limits = [
 const valid = n => Number.isFinite(n) && n >= 0;
 const format = new Intl.NumberFormat('en-US',{maximumFractionDigits:2});
 
-async function query(binding,sql,start) {
+export async function query(binding,sql,params) {
   if (!binding) return {};
   let timer;
   try {
     const result=await Promise.race([
-      binding.query({query:sql,params:{start}}),
+      binding.query({query:sql,params}),
       new Promise(resolve=>{timer=setTimeout(resolve,3000,null)})
     ]);
     return result?.data?.length===1 ? result.data[0]??{} : {};
@@ -23,10 +23,14 @@ async function query(binding,sql,start) {
   finally { clearTimeout(timer); }
 }
 
-export async function capacity(env,now,bytes) {
+export async function dailyUsage(env,now) {
   const day=now.toISOString().slice(0,10), start=day+'T00:00:00.000Z';
-  const [worker,db]=await Promise.all([query(env.METRICS,requests,start),query(env.METRICS,rows,start)]);
-  return renderCapacity({requests:worker.requests,writes:db.writes,reads:db.reads,bytes},now);
+  const [worker,db]=await Promise.all([query(env.METRICS,requests,{start}),query(env.METRICS,rows,{start})]);
+  return {requests:worker.requests,writes:db.writes,reads:db.reads};
+}
+
+export async function capacity(env,now,bytes) {
+  return renderCapacity({...await dailyUsage(env,now),bytes},now);
 }
 
 export function renderCapacity(values,now) {
