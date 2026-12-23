@@ -117,6 +117,12 @@ fn prepare(app: &AppHandle, dir: &Path) -> Option<bool> {
     Some(true)
 }
 
+fn report(client: &reqwest::Client, body: String) -> reqwest::RequestBuilder {
+    client.post(URL)
+        .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+        .body(body)
+}
+
 pub fn activity(app: &AppHandle) {
     let Some(dir) = available(app) else { return };
     if BUSY.swap(true, Ordering::AcqRel) { return; }
@@ -134,13 +140,26 @@ pub fn activity(app: &AppHandle) {
             let _lock = LOCK.lock().ok()?;
             claim(&dir, Utc::now().date_naive())
         }).await else { return };
-        let _ = client.post(URL).header("Content-Type", "application/octet-stream").body(body).send().await;
+        let _ = report(&client, body).send().await;
     });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fixed_request_discloses_no_installation_or_version() {
+        let client = crate::net::builder().no_proxy().build().unwrap();
+        let req = report(&client, "2026-12-27,1,1".into()).build().unwrap();
+        assert_eq!(req.method(), reqwest::Method::POST);
+        assert_eq!(req.url().scheme(), "https");
+        assert_eq!(req.url().path(), "/v1/active");
+        assert!(req.url().query().is_none());
+        assert_eq!(req.headers().len(), 1);
+        assert_eq!(req.headers()["content-type"], "application/octet-stream");
+        assert_eq!(req.body().unwrap().as_bytes().unwrap(), b"2026-12-27,1,1");
+    }
 
     #[test]
     fn only_one_report_per_utc_date_and_calendar_period_start() {

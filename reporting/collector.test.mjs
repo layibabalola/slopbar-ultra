@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
-import { collect } from './collector.mjs';
+import { collect, relay } from './collector.mjs';
 const date = new Date('2026-12-23T04:00:00Z');
 const make = (body,headers={},query='') => new Request('https://counter.invalid/v1/active'+query, {
   method: 'POST', headers: { 'content-length': '14', 'content-type':'application/octet-stream', ...headers }, body,
@@ -60,4 +60,32 @@ test('failed transactions roll back and complete years survive new and repeated 
   await send(new Date(+date+800*86400000));
   assert.equal(db.rows().length,rows.length);
   assert.deepEqual(db.rows().filter(r=>r.starts<'2027-01-01'),first);
+});
+
+test('legacy posts pass only validated report fields, never identity or duplicate fallback writes',async t=>{
+  const db=fixture(t);
+  const dest='https://slopbar-ultra-activity.fixture.workers.dev/v1/active';
+  let attempts=0;
+  const send=async(url,opts)=>{
+    attempts++;
+    assert.equal(url,dest);
+    assert.equal(opts.redirect,'manual');
+    assert.deepEqual(Object.keys(opts.headers).sort(),['Content-Type','User-Agent']);
+    return collect(make(opts.body),db,date);
+  };
+  const valid=()=>make('2026-12-23,1,1',{'x-visitor':'synthetic'});
+  assert.equal((await relay(valid(),dest,date,send)).status,204);
+  assert.equal(db.rows().length,3);
+  assert.equal((await relay(make('2026-12-23,1,1',{cookie:'test'}),dest,date,send)).status,400);
+  assert.equal((await relay(valid(),'https://example.invalid/',date,send)).status,503);
+  assert.equal(attempts,1);
+  for(const result of [302,500,null]){
+    assert.equal((await relay(valid(),dest,date,async()=>{
+      attempts++;
+      if(!result)throw Error('timeout');
+      return new Response(null,{status:result});
+    })).status,503);
+  }
+  assert.equal(attempts,4);
+  assert.ok(db.rows().every(r=>r.installations===1));
 });
