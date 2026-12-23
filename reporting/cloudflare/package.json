@@ -1,0 +1,11 @@
+{
+  "name": "slopbar-activity",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test *.test.mjs ../collector.test.mjs"
+  },
+  "dependencies": {
+    "jose": "6.3.1"
+  }
+}

@@ -1,0 +1,173 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Activity · SlopBar Ultra</title>
+<style>
+*{box-sizing:border-box}
+:root{--ink:#192d2a;--muted:#546864;--border:#d7e1dc;--green:#086653;--accent:#c54c28;color:var(--ink);font:100%/1.5 system-ui,sans-serif;background:#f5f8f6;font-variant-numeric:tabular-nums}
+body,h1,h2,p{margin:0} header{background:white;border-bottom:1px solid var(--border)}
+nav,main{width:min(68rem,92%);margin:auto}
+nav,.row,.brand,.actions{display:flex;align-items:center;justify-content:space-between;gap:1rem;flex-wrap:wrap}
+nav{min-height:4.6rem;padding:.85rem 0}.brand{gap:.65rem;font-weight:730;font-size:1.15rem;letter-spacing:-.03em}
+main{padding:2.2rem 0 4rem}h1{font-size:clamp(1.75rem,4vw,2.5rem);letter-spacing:-.05em;line-height:1.25}
+h2{font-size:1.21rem;letter-spacing:-.025em} p,small,.muted{color:var(--muted)}
+small,.small,td,th,summary,nav a{font-size:.9rem}
+a,summary{color:var(--green);text-underline-offset:.25em}
+a:focus-visible,button:focus-visible,summary:focus-visible{outline:3px solid #ca5a32;outline-offset:3px}
+button,summary{cursor:pointer}button{font:inherit;color:inherit;padding:.48rem .9rem;background:white;border:1px solid var(--border);border-radius:.55rem;font-weight:600}
+.actions{gap:.75rem}.refresh{display:flex;align-items:center;gap:.5rem;font-size:.92rem}
+.refresh:hover,.range button:hover{background:#edf4f1}
+.metrics{display:grid;grid-template-columns:repeat(3,1fr);gap:1rem;margin:1.65rem 0 1.15rem}
+.metric,.surface{background:white;border:1px solid var(--border);box-shadow:0 2px 3px #193c2a06;border-radius:.95rem;padding:1.35rem}
+.metric{text-align:left;min-width:0;display:flex;flex-direction:column;gap:.28rem}
+.metric:hover{border-color:var(--green)}.metric[aria-pressed=true]{background:#114d42;border-color:#114d42;color:white}
+.metric[aria-pressed=true] small{color:#def4eb}.metric strong{font-weight:620;font-size:clamp(2rem,4vw,2.85rem);letter-spacing:-.05em;line-height:1.25;overflow-wrap:anywhere}
+.metric small{font-weight:400}.surface{padding:1.5rem;margin-bottom:1rem}
+.range{background:#eff3f1;border-radius:.65rem;padding:.22rem;display:flex;gap:.1rem}
+.range button{font-size:.9rem;padding:.3rem .65rem;border:1px solid transparent;background:transparent}
+.range button[aria-pressed=true]{background:white;border-color:var(--border)}
+[hidden]{display:none!important}.note{font-size:.91rem;max-width:52rem;margin-top:.25rem}
+#plot{position:relative;height:15rem;margin:2.25rem .35rem 2.8rem 3.5rem}
+.grid{position:absolute;width:100%;border-top:1px solid #e4ebe7;pointer-events:none}
+.grid span{position:absolute;right:calc(100% + .7rem);top:-.75em;font-size:.85rem;color:var(--muted)}
+#bars{position:absolute;inset:0;display:flex}
+.bar{position:relative;flex:1;min-width:0;background:none;border:0;border-radius:0;padding:0}
+.bar:hover,.bar:focus-visible{background:#0866530c}
+.bar i{display:block;position:absolute;bottom:0;left:50%;transform:translateX(-50%);width:min(70%,4.5rem);background:var(--green);border-radius:4px 4px 0 0}
+.bar.current i{background:var(--accent)}.bar.zero i{height:2px!important}
+.tick{position:absolute;top:calc(100% + .65rem);font-size:.85rem;font-weight:400;white-space:nowrap;transform:translateX(-50%);color:var(--muted)}
+.bar:first-child .tick{left:0;transform:none}.bar:last-child .tick{right:0;transform:none}
+#empty{position:absolute;top:45%;inset-inline:0;text-align:center;pointer-events:none}
+#empty span{background:white;padding:.4rem;color:var(--muted)}
+#readout{font-weight:600;font-size:.95rem}.key{display:flex;gap:1rem;flex-wrap:wrap;font-size:.875rem;color:var(--muted)}
+.key span:before{content:"";border-radius:2px;background:var(--green);display:inline-block;width:.7rem;height:.7rem;margin-right:.45rem}
+.key span:last-child:before{background:var(--accent)}
+table{border-collapse:collapse;width:100%;margin-top:.75rem}
+td,th{text-align:right;border-bottom:1px solid #e7ece9;padding:.8rem .4rem}th{font-weight:550;color:var(--muted)}td:first-child,th:first-child{text-align:left;padding-left:0}
+td:last-child,th:last-child{padding-right:0}tr:last-child td{border:0}
+td small{margin-left:.7rem;color:#a44325;font-size:.83rem}.up{color:#086653}.down{color:#a44325}
+#more{display:block;margin:1rem auto 0;font-size:.9rem}
+summary{font-weight:600}details p{max-width:56rem;margin:.6rem 0}
+@media(max-width:650px){main{padding-top:1.3rem}.metrics{gap:.4rem;margin-top:1rem}.metric{padding:.9rem .5rem;font-size:.875rem}.metric small{font-size:.8rem}.surface{padding:1rem}
+#plot{height:11rem;margin-left:2.5rem;margin-right:0}.actions{gap:.45rem}td small{display:block;margin:0}.brand{font-size:1rem}nav{gap:.4rem}nav .muted{display:none}td,th{font-size:.85rem}.row{gap:.7rem}.tick{font-size:.78rem}}
+.year{display:flex;align-items:center;gap:.65rem;font-size:.92rem}
+select{appearance:none;font:inherit;color:var(--ink);background:white;padding:.45rem 2.2rem .45rem .7rem;border-radius:.55rem;border:1px solid var(--border)}
+.year:after{content:'';width:7px;height:7px;border:solid currentColor;border-width:0 2px 2px 0;transform:translate(-2.2rem,-2px) rotate(45deg);pointer-events:none}
+.tools{margin:1.1rem 0 .7rem}.scroll{overflow:auto}
+.bar.pair i{width:min(41%,2.2rem);left:73%}.bar.pair i.last{left:27%;background:#9db5ae}
+.key span:first-child:before{background:#9db5ae}
+#bars .bar i.nil{height:2px!important}
+.history{overflow-x:auto}.history table{min-width:30rem}.export{font-size:.92rem}
+</style></head>
+<body>
+<header><nav><div class="brand"><svg viewBox="0 0 32 32" width="32" height="32" aria-hidden="true"><circle cx="16" cy="16" r="12" stroke="#dfdcd6" stroke-width="5" fill="none"/><circle cx="16" cy="16" r="12" stroke="#c54c28" stroke-width="5" fill="none" stroke-dasharray="48 80" transform="rotate(-90 16 16)"/></svg>SlopBar Ultra</div>
+<div class="actions small"><span class="muted">Private dashboard</span><a href="/cdn-cgi/access/logout" target="_top">Sign out</a></div></nav></header>
+<main>
+<div class="row"><h1>Active installations</h1><div class="actions"><small id="stamp"></small><button id="refresh" class="refresh"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M20 4v6h-6M4 20v-6h6M20 10a8 8 0 0 0-14-3M4 14a8 8 0 0 0 14 3"/></svg>Refresh</button></div></div>
+<p class="note">Each reporting Windows profile counts once per period. One person can use several profiles.</p>
+<noscript>Enable JavaScript to view the activity charts.</noscript>
+<div class="metrics" id="metrics" role="group" aria-label="Choose a trend"></div>
+<section class="surface" aria-labelledby="title">
+<div class="row"><div><h2 id="title">Activity trend</h2><p class="note" id="compare"></p></div>
+<div class="range" id="range" role="group" aria-label="Daily history"><button>7 days</button><button>30 days</button><button>90 days</button></div></div>
+<div class="row tools"><label class="year">View <select id="year"><option value="">Recent periods</option></select></label>
+<a class="export" href="/dashboard?export=csv" download>Download all history (CSV)</a></div>
+<div class="scroll" id="chart"><div id="plot"><div id="lines"></div><div id="bars"></div><div id="empty" hidden><span>No reports in this period</span></div></div></div>
+<div class="row"><output id="readout"></output><div class="key"><span>Previous year</span><span>Selected period</span><span>In progress</span></div></div>
+</section>
+<section class="surface"><div class="row"><h2 id="history">History</h2><small>All dates in UTC</small></div>
+<div class="history"><table aria-labelledby="history"><thead><tr><th scope="col">Period</th><th scope="col">Active</th><th scope="col">Change</th><th scope="col">Last year</th><th scope="col">Year over year</th></tr></thead><tbody id="rows"></tbody></table></div>
+<button id="more">Show all</button></section>
+<details><summary>How to read these counts</summary>
+<p>Reporting began on December 23, 2026 UTC. Aggregate counts are kept indefinitely. Choose a year for all periods starting in it. Recent history covers up to 90 days, 13 weeks or 12 months. Weeks start on Monday. Each week and month has its own count, so returning installations count once even if used every day.</p>
+<p>Change compares consecutive complete periods. Year over year compares the same date, ISO week number or month one year earlier. February 29 and an unmatched week 53 have no comparison. Percentages require a nonzero baseline. A dash means one of them is still in progress, includes the launch, or is unavailable. A zero means no reports were received.</p>
+<p>Opening the flyout or account switcher, or using Settings, counts as activity. Profiles with an exclusion marker and people who opt out do not report. Offline use can go uncounted. Reports are anonymous and unauthenticated, so these numbers are estimates.</p>
+</details></main>
+<script>
+const data=__STATS__;
+const $=id=>document.getElementById(id);
+const labels={day:['Today','Daily'],week:['This week','Weekly'],month:['This month','Monthly']};
+const fmt=(d,opts={month:'short',day:'numeric'})=>new Date(d).toLocaleDateString('en-US',{...opts,timeZone:'UTC'});
+const count=n=>n.toLocaleString('en-US');
+const stamp=new Date(data.asOf);
+$('stamp').textContent=fmt(stamp)+' · '+data.asOf.slice(11,16)+' UTC';
+const query=new URLSearchParams(location.search);
+let period=Object.keys(labels).includes(query.get('period'))?query.get('period'):'day';
+let days=[7,30,90].includes(Number(query.get('days')))?Number(query.get('days')):30;
+for(let y=stamp.getUTCFullYear();y>=Number(data.launch.slice(0,4));y--){
+  $('year').add(new Option(String(y),String(y),false,y===data.year));
+}
+function path(year){return '?period='+period+'&days='+days+(year?'&year='+year:'')}
+$('year').onchange=()=>{location.search=path($('year').value)};
+let expanded=false, points=[];
+const label=(p,d)=>p==='day'?fmt(d.date):p==='week'?fmt(d.date)+' – '+fmt(d.end):fmt(d.date,{month:'long',year:'numeric'});
+function change(a,b){
+  if(!a||!b||a.partial||a.current||b.partial||b.current)return '—';
+  const delta=a.total-b.total;
+  const pct=b.total&&delta?' ('+(delta>0?'+':'')+(100*delta/b.total).toLocaleString('en-US',{maximumFractionDigits:1})+'%)':'';
+  return (delta>0?'+':'')+count(delta)+pct;
+}
+for(const p of Object.keys(labels)){
+  const b=document.createElement('button'), current=data.latest[p];
+  b.className='metric';b.dataset.period=p;
+  b.innerHTML='<span>'+labels[p][0]+'</span><strong>'+count(current.total)+'</strong><small>'+label(p,current)+'</small>';
+  b.onclick=()=>{period=p;expanded=false;render()};
+  $('metrics').append(b);
+}
+for(const [i,b] of Array.from($('range').children).entries()){
+  b.onclick=()=>{days=[7,30,90][i];expanded=false;render()};
+}
+function draw(){
+  const reversed=points.slice().reverse(), bars=$('bars'),lines=$('lines');
+  $('plot').style.minWidth=points.length>40?(points.length*10)+'px':'';
+  const max=Math.max(0,...points.map(x=>Math.max(x.total,x.prior??0))),step=Math.max(1,Math.ceil(max/4));
+  const ticks=Math.max(3,Math.floor(bars.clientWidth/100));
+  lines.replaceChildren();bars.replaceChildren();
+  for(let i=0;i<=4;i++){
+    const line=document.createElement('div');line.className='grid';line.style.bottom=i*25+'%';
+    line.innerHTML='<span>'+Intl.NumberFormat('en-US',{notation:'compact'}).format(step*i)+'</span>';
+    lines.append(line);
+  }
+  const positions=new Set(Array.from({length:ticks},(_,i)=>Math.round(i*(points.length-1)/(ticks-1))));
+  function read(d){return label(period,d)+' · '+count(d.total)+(d.total===1?' installation':' installations')+(d.prior===null?'':' · '+fmt(d.prev,{month:'short',day:'numeric',year:'numeric'})+' · '+count(d.prior))}
+  $('readout').textContent=points.length?read(points[0]):'No weeks start in this year yet.';$('empty').hidden=max!==0;
+  reversed.forEach((d,i)=>{
+    const b=document.createElement('button');
+    b.className='bar'+(d.current?' current':'')+(d.prior===null?'':' pair');
+    b.setAttribute('aria-label',read(d));
+    const bar=(v,cls)=>'<i class="'+cls+(v?'':' nil')+'" style="height:'+100*v/(4*step)+'%"></i>';
+    b.innerHTML=bar(d.total,'')+(d.prior===null?'':bar(d.prior,'last'));
+    if(positions.has(i))b.innerHTML+='<span class="tick">'+(period==='month'?fmt(d.date,{month:'short'}):fmt(d.date))+'</span>';
+    b.onfocus=b.onpointerenter=b.onclick=()=>{$('readout').textContent=read(d)};
+    bars.append(b);
+  });
+}
+function table(){
+  $('rows').innerHTML=points.slice(0,expanded?points.length:7).map((d,i)=>{
+    const delta=change(d,data[period][i+1]);
+    const yoy=d.prior===null?'—':change(d,{total:d.prior});
+    const status=d.current?'In progress':d.partial?'Launch':'';
+    return '<tr><td>'+label(period,d)+(status?'<small>'+status+'</small>':'')+'</td><td>'+count(d.total)+'</td><td class="'+(delta[0]==='+'?'up':delta[0]==='-'?'down':'')+'">'+delta+'</td><td>'+(d.prior===null?'—':count(d.prior))+'</td><td class="'+(yoy[0]==='+'?'up':yoy[0]==='-'?'down':'')+'">'+yoy+'</td></tr>';
+  }).join('');
+  $('more').hidden=points.length<=7;$('more').textContent=expanded?'Show fewer':'Show all '+points.length;
+}
+function render(){
+  const all=data[period];points=!data.year&&period==='day'?all.slice(0,days):all;
+  for(const b of $('metrics').children)b.setAttribute('aria-pressed',String(b.dataset.period===period));
+  $('range').hidden=period!=='day'||!!data.year;
+  Array.from($('range').children).forEach((b,i)=>b.setAttribute('aria-pressed',String(days===[7,30,90][i])));
+  $('title').textContent=labels[period][1]+' activity'+(data.year?' · '+data.year:'');
+  $('history').textContent=labels[period][1]+' history'+(data.year?' · '+data.year:'');
+  const complete=points.find(p=>p.prior!==null);
+  $('compare').textContent=complete ? label(period,complete)+' · '+change(complete,{total:complete.prior})+' year over year' :
+    'Year-over-year comparisons need two matching, complete periods.';
+  history.replaceState(null,'',path(data.year));
+  draw();table();
+  $('chart').scrollLeft=$('chart').scrollWidth;
+}
+$('more').onclick=()=>{expanded=!expanded;table()};
+$('refresh').onclick=()=>location.reload();
+window.addEventListener('resize',draw);
+window.addEventListener('pageshow',e=>{if(e.persisted)location.reload()});
+render();
+</script></body></html>
