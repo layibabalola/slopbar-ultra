@@ -1,4 +1,4 @@
-import { isOwner } from './access.mjs';
+import { isOwner, passwordAccepted, passwordMode } from './access.mjs';
 const launch = '2026-12-23';
 const dayMs = 86400000;
 const iso = d => new Date(d).toISOString().slice(0, 10);
@@ -65,7 +65,14 @@ export async function dashboard(request, env, html, now=new Date(), authorize=is
   const reply=(body,status)=>new Response(body,{status,headers});
   const message=(title,body,link,label)=>'<!doctype html><meta charset=utf-8><meta name="viewport" content="width=device-width,initial-scale=1"><title>SlopBar Ultra</title><main style="font:1rem/1.6 system-ui;max-width:28rem;margin:14vh auto;padding:2rem;color:#182923"><strong>SlopBar Ultra</strong><h1>'+title+'</h1><p>'+body+'</p><a style="color:#096c52" target="_top" href="'+link+'">'+label+'</a></main>';
   if (request.method !== 'GET') return reply('Method not allowed',405);
-  if (!await authorize(request, env)) return reply(message('Owner access only',
+  if (passwordMode(env)) {
+    if (!await passwordAccepted(request,env)) {
+      headers['WWW-Authenticate']='Basic realm="SlopBar Ultra owner", charset="UTF-8"';
+      return reply('Owner sign-in required.',401);
+    }
+    html=html.replace('<a href="/cdn-cgi/access/logout" target="_top">Sign out</a>',
+      '<span>Owner access</span>');
+  } else if (!await authorize(request, env)) return reply(message('Owner access only',
     'Sign in through Cloudflare Access with the account that owns this dashboard.',
     '/cdn-cgi/access/logout','Switch account'),403);
   try {

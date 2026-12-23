@@ -1,3 +1,4 @@
+import { createHash, randomBytes } from 'node:crypto';
 import { createRequire } from 'node:module';
 // Optional second argument points at the package.json of an isolated Wrangler toolchain.
 const { Miniflare, Response: WorkerResponse } = createRequire(process.argv[3] ? resolve(process.argv[3]) : import.meta.url)('miniflare');
@@ -24,7 +25,10 @@ const config=name=>{
       {type:'Text',path:resolve(dir,html)}
     ]};
 };
-const mf=new Miniflare({host:'127.0.0.1',workers:[config('public'),config('private')],d1Persist:false});
+const secret=randomBytes(32).toString('base64url');
+const verifier=createHash('sha256').update(secret).digest('hex');
+const basic={...config('private'),name:'basic',bindings:{OWNER_VERIFIER:verifier}};
+const mf=new Miniflare({host:'127.0.0.1',workers:[config('public'),config('private'),basic],d1Persist:false});
 try{
  const db=await mf.getD1Database('DB','public');
  for(const part of readFileSync('schema.sql','utf8').split(';')){
@@ -56,5 +60,17 @@ try{
  const exportResponse=await read(owner,'/dashboard?export=csv');
  assert.equal(exportResponse.status,200);
  assert.match(await exportResponse.text(),/day,\d{4}-\d\d-\d\d,2/);
+ const passwordWorker=await mf.getWorker('basic');
+ for (const route of ['/dashboard','/dashboard?export=csv']){
+   const auth=value=>({headers:{authorization:'Basic '+btoa('owner:'+value)}});
+   const anon=await passwordWorker.fetch(origin+route);
+   assert.equal(anon.status,401);
+   assert.match(anon.headers.get('www-authenticate'),/Basic/);
+   assert.equal((await passwordWorker.fetch(origin+route,auth('X'.repeat(43)))).status,401);
+   assert.equal((await priv.fetch(origin+route,auth(secret))).status,403);
+   const result=await passwordWorker.fetch(origin+route,auth(secret));
+   assert.equal(result.status,200);
+   assert.doesNotMatch(await result.text(),/cdn-cgi\/access\/logout/);
+ }
  console.log('PASS - Worker bundles, D1, privacy page, two reports, authorized and denied dashboard and CSV reads.');
 }finally{await mf.dispose()}
