@@ -1,6 +1,6 @@
 # Moving the Ultra activity counter
 
-This is a plan. The live counter stays on ChatGPT Sites until the owner approves a destination, release and cutover. No provider credentials or production exports belong in Git.
+The owner approved moving to Cloudflare Workers and D1 on the free workers.dev address. See the [deployment guide](cloudflare/README.md) and [current endpoints](README.md). The original plan below is preserved for rollback and future host changes. The selected transition uses a validated, single-send relay from the original Sites address. Once active, only the frozen pre-relay counts need to be imported. No provider credentials or production exports belong in Git.
 
 ## Decision and timing
 

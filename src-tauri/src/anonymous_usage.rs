@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::{io::{self, Read, Write}, path::{Path, PathBuf}, sync::{Mutex, atomic::{AtomicBool, Ordering}}, time::Duration};
 use tauri::{AppHandle, Manager};
 
-const URL: &str = "https://slopbar-ultra-activity.mentatduke.chatgpt.site/v1/active";
+const URL: &str = "https://slopbar-ultra-activity.slopbar-ultra.workers.dev/v1/active";
 const STATE: &str = "anonymous-usage.json";
 const EXCLUDED: &str = "usage-excluded";
 static LOCK: Mutex<()> = Mutex::new(());
@@ -154,6 +154,7 @@ mod tests {
         let req = report(&client, "2026-12-27,1,1".into()).build().unwrap();
         assert_eq!(req.method(), reqwest::Method::POST);
         assert_eq!(req.url().scheme(), "https");
+        assert_eq!(req.url().host_str(), Some("slopbar-ultra-activity.slopbar-ultra.workers.dev"));
         assert_eq!(req.url().path(), "/v1/active");
         assert!(req.url().query().is_none());
         assert_eq!(req.headers().len(), 1);

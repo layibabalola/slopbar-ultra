@@ -1,6 +1,6 @@
 # Direct Cloudflare Free hosting
 
-This is the deployment source for the [migration plan](../MIGRATION.md). The existing Sites service remains live until cutover. Recheck the selected account and its Workers plan. The free tier has daily request and database limits. Do not enable a paid subscription, change nameservers or overwrite an existing service as part of initial setup.
+This is the deployment source for the [migration plan](../MIGRATION.md). The [public collector](https://slopbar-ultra-activity.slopbar-ultra.workers.dev) and [owner dashboard](https://slopbar-ultra-dashboard.slopbar-ultra.workers.dev/dashboard) share one database. The Sites service remains a compatibility path for older clients. Recheck the selected account and its Workers plan. The free tier has daily request and database limits. Do not enable a paid subscription, change nameservers or overwrite an existing service as part of initial setup.
 
 ## Boundaries
 
