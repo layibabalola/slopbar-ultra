@@ -1,4 +1,5 @@
 import { isOwner, passwordAccepted, passwordMode } from './access.mjs';
+import { capacity } from './capacity.mjs';
 const launch = '2026-12-23';
 const dayMs = 86400000;
 const iso = d => new Date(d).toISOString().slice(0, 10);
@@ -60,7 +61,7 @@ export async function dashboard(request, env, html, now=new Date(), authorize=is
     'Content-Type':'text/html; charset=utf-8', 'Cache-Control':'private, no-store',
     'X-Robots-Tag':'noindex, nofollow', 'Referrer-Policy':'no-referrer',
     'X-Content-Type-Options':'nosniff', 'X-Frame-Options':'DENY',
-    'Content-Security-Policy':"default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+    'Content-Security-Policy':"default-src 'none'; connect-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
   };
   const reply=(body,status)=>new Response(body,{status,headers});
   const message=(title,body,link,label)=>'<!doctype html><meta charset=utf-8><meta name="viewport" content="width=device-width,initial-scale=1"><title>SlopBar Ultra</title><main style="font:1rem/1.6 system-ui;max-width:28rem;margin:14vh auto;padding:2rem;color:#182923"><strong>SlopBar Ultra</strong><h1>'+title+'</h1><p>'+body+'</p><a style="color:#096c52" target="_top" href="'+link+'">'+label+'</a></main>';
@@ -75,10 +76,20 @@ export async function dashboard(request, env, html, now=new Date(), authorize=is
   } else if (!await authorize(request, env)) return reply(message('Owner access only',
     'Sign in through Cloudflare Access with the account that owns this dashboard.',
     '/cdn-cgi/access/logout','Switch account'),403);
+  const url=new URL(request.url);
+  const exportCsv=url.searchParams.get('export')==='csv';
+  if(!exportCsv && url.searchParams.get('capacity')==='1'){
+    let bytes;
+    try {
+      const row=await env.DB.prepare('SELECT installations FROM activity WHERE period=? AND starts=?')
+        .bind('day',iso(now)).all();
+      if(row.success) bytes=row.meta?.size_after;
+    } catch { /* Account metrics remain useful even when D1 refuses queries. */ }
+    return reply(await capacity(env,now,bytes),200);
+  }
   try {
-    const url=new URL(request.url);
     const sql='SELECT period, starts, installations FROM combined_activity';
-    if(url.searchParams.get('export')==='csv'){
+    if(exportCsv){
       const {success,results}=await env.DB.prepare(sql+' ORDER BY period, starts').all();
       if(!success) throw Error('Export failed');
       validate(results);
@@ -93,13 +104,15 @@ export async function dashboard(request, env, html, now=new Date(), authorize=is
       return reply('Year unavailable',400);
     const y=year??now.getUTCFullYear();
     // Two earlier years cover rolling windows, their comparisons and ISO crossovers.
-    const {success,results}=await env.DB.prepare(sql+' WHERE (starts BETWEEN ? AND ?) OR starts >= ?')
+    const {success,results,meta}=await env.DB.prepare(sql+' WHERE (starts BETWEEN ? AND ?) OR starts >= ?')
       .bind((y-2)+'-01-01',y+'-12-31',iso(+now-31*dayMs)).all();
     if(!success) throw Error('Read failed');
     const summary=timeline(results,now,year);
     if(!summary.day.length) throw Error('No coverage');
+    html=html.replace('__CAPACITY__',await capacity(env,now,meta?.size_after));
     return reply(html.replace('__STATS__',JSON.stringify(summary).replaceAll('<','\\u003c')),200);
   } catch {
+    if(!exportCsv) return reply(html.replace('__CAPACITY__',await capacity(env,now)).replace('__STATS__','null'),503);
     return reply(message('Activity unavailable','The counter could not be read. No totals are shown.','/dashboard','Try again'),503);
   }
 }

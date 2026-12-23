@@ -8,6 +8,14 @@ This is the deployment source for the [migration plan](../MIGRATION.md). The [pu
 - The separate dashboard Worker serves `/`, `/dashboard` and the CSV query. Disable preview URLs. The dashboard denies all reads until an owner authentication method is configured. Choose a single method below.
 - D1 database `slopbar-ultra-activity` separates native counts in `activity` from the latest verified legacy snapshot in `sites_history`. The read-only view `combined_activity` totals matching periods. Store only the three aggregate fields. Preserve indefinitely under the [retention policy](../README.md). Review before reaching 80% of capacity. No application request logs or raw report archive. Check independent provider log and backup policies before activation.
 
+## Free plan capacity
+
+Only the private Worker has the Analytics SQL binding. It reads the current UTC day's account-wide Worker invocation count and D1 row reads and writes. Cloudflare can sample or delay these estimates. D1 query metadata supplies the current activity database size. The four budgets are 100,000 Worker requests, 5 million rows read, 100,000 rows written and 500 MB for this database. Review the [Workers limits](https://developers.cloudflare.com/workers/platform/limits/), [D1 pricing](https://developers.cloudflare.com/d1/platform/pricing/) and [database size limit](https://developers.cloudflare.com/d1/platform/limits/) when maintaining these values.
+
+On load and every five minutes while visible, the dashboard displays the highest threshold reached by any available reading. At 70% review usage, at 85% check remaining capacity, and at 95% expect possible reporting gaps. At 100% check Cloudflare for service errors. Daily quotas reset at midnight UTC. Storage does not reset. Only the owner can approve disposal of history or a plan change. Alerts stay on the dashboard. There is no messaging service, background job or upgrade action.
+
+Each refresh uses one authenticated Worker request, two aggregate analytics queries and one indexed activity lookup. Readings live only in the current no-store response and page, replaced on refresh and discarded when closed. No capacity table, logs or historical snapshots are created. Missing data shows as unavailable. A failed refresh flags the last reading as stale. If D1 stops responding, account readings remain available while the Worker can serve requests.
+
 ## Owner sign-in
 
 **Wrangler-only deployment.** The owner signs in over HTTPS with the username `owner` and a generated 256-bit random password. The Windows helper `Show-DashboardPassword.ps1 -Create` creates one DPAPI-encrypted file under `%LOCALAPPDATA%/SlopBarUltraOwner/dashboard.dpapi` for the current user and refuses to replace an existing file. Running the same helper without arguments reveals the password on request in a local dialog for up to 60 seconds. Use the Start menu shortcut on the enrolled computer. Close the private browser session after use on a shared machine. The browser may cache HTTP authentication.
@@ -18,7 +26,7 @@ Provision only the lowercase SHA-256 hex digest of the 43-character unpadded bas
 
 ## Local checks
 
-Use Node 24 or later, npm and a separate Wrangler installation. Run in this directory. Keep generated configuration, bundles and smoke fixtures outside Git. For the smoke step, provide the path to a package.json beside node_modules with Miniflare 4 installed. Tested with Wrangler 4.92.0 and Miniflare 4.20260515.0. Use a clean test checkout so the placeholder cannot overwrite deployed settings.
+Use Node 24 or later, npm and Wrangler 4.145.0 or later for the [Analytics SQL binding](https://developers.cloudflare.com/workers/runtime-apis/bindings/analytics-sql/). Run in this directory. Keep generated configuration, bundles and smoke fixtures outside Git. For the smoke step, provide the path to a separate package.json beside node_modules with Miniflare 4 installed. Tested with Wrangler 4.177.0 and Miniflare 4.20260515.0. Use a clean test checkout so the placeholder cannot overwrite deployed settings.
 
 ```text
 npm ci --ignore-scripts

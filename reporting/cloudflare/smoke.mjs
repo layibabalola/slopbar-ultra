@@ -37,7 +37,7 @@ try{
  const pub=await mf.getWorker('public'),priv=await mf.getWorker('private');
  const origin='https://test.invalid';
  assert.match(await (await pub.fetch(origin+'/')).text(),/indefinitely/);
- for(const route of ['/dashboard','/dashboard?export=csv']){
+ for(const route of ['/dashboard','/dashboard?export=csv','/dashboard?capacity=1']){
    assert.equal((await pub.fetch(origin+route)).status,404);
    assert.equal((await priv.fetch(origin+route)).status,403);
  }
@@ -61,7 +61,7 @@ try{
  assert.equal(exportResponse.status,200);
  assert.match(await exportResponse.text(),/day,\d{4}-\d\d-\d\d,2/);
  const passwordWorker=await mf.getWorker('basic');
- for (const route of ['/dashboard','/dashboard?export=csv']){
+ for (const route of ['/dashboard','/dashboard?export=csv','/dashboard?capacity=1']){
    const auth=value=>({headers:{authorization:'Basic '+btoa('owner:'+value)}});
    const anon=await passwordWorker.fetch(origin+route);
    assert.equal(anon.status,401);
@@ -70,7 +70,9 @@ try{
    assert.equal((await priv.fetch(origin+route,auth(secret))).status,403);
    const result=await passwordWorker.fetch(origin+route,auth(secret));
    assert.equal(result.status,200);
-   assert.doesNotMatch(await result.text(),/cdn-cgi\/access\/logout/);
+   const content=await result.text();
+   assert.doesNotMatch(content,/cdn-cgi\/access\/logout/);
+   if(!route.includes('csv'))assert.match(content,/of 500 MB/);
  }
  console.log('PASS - Worker bundles, D1, privacy page, two reports, authorized and denied dashboard and CSV reads.');
 }finally{await mf.dispose()}

@@ -15,6 +15,7 @@ for (const service of ['public','private']) {
     observability:{enabled:false},
     d1_databases:[{binding:'DB',database_name:'slopbar-ultra-activity',database_id:database}]
   };
+  if(service==='private') config.analytics={binding:'METRICS'};
   if(service==='private' && issuer) config.vars={ACCESS_ISSUER:issuer, ACCESS_AUD:audience};
   writeFileSync(new URL('wrangler.local.'+service+'.jsonc',import.meta.url),JSON.stringify(config,null,2)+'\n');
 }
