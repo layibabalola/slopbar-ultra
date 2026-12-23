@@ -448,6 +448,59 @@ fn parses_gemini_oauth_js_and_finds_antigravity_cli() {
     assert_eq!(find_antigravity_in(&p), Some(agy));
 }
 
+#[test]
+fn picks_highest_version_antigravity_cli() {
+    assert_eq!(parse_antigravity_version("1.6.1\r\n"), Some(vec![1, 6, 1]));
+    assert_eq!(parse_antigravity_version("agy v1.10.2"), Some(vec![1, 10, 2]));
+    assert_eq!(parse_antigravity_version("unknown"), None);
+
+    let old = PathBuf::from(r"C:\user\.gemini\bin\agy.exe");
+    let new = PathBuf::from(r"C:\winget\agy.exe");
+
+    // Newer copy on PATH beats older copy in .gemini\bin.
+    let chosen = select_antigravity(vec![old.clone(), new.clone()], |p| {
+        if p == old.as_path() {
+            Some(vec![1, 5, 25])
+        } else {
+            Some(vec![1, 6, 1])
+        }
+    });
+    assert_eq!(chosen, Some(new.clone()));
+
+    // Newer copy in .gemini\bin still wins.
+    let chosen = select_antigravity(vec![old.clone(), new.clone()], |p| {
+        if p == old.as_path() {
+            Some(vec![1, 7, 0])
+        } else {
+            Some(vec![1, 6, 1])
+        }
+    });
+    assert_eq!(chosen, Some(old.clone()));
+
+    // Equal versions keep search order.
+    let chosen = select_antigravity(vec![old.clone(), new.clone()], |_| Some(vec![1, 6, 1]));
+    assert_eq!(chosen, Some(old.clone()));
+
+    // A probed version beats a candidate whose version cannot be read.
+    let chosen = select_antigravity(vec![old.clone(), new.clone()], |p| {
+        if p == old.as_path() { None } else { Some(vec![1, 5, 25]) }
+    });
+    assert_eq!(chosen, Some(new.clone()));
+
+    // If no candidate reports a version, fall back to search order.
+    let chosen = select_antigravity(vec![old.clone(), new.clone()], |_| None);
+    assert_eq!(chosen, Some(old));
+
+    // Single candidate returns directly without probing.
+    let mut probed = false;
+    let chosen = select_antigravity(vec![new.clone()], |_| {
+        probed = true;
+        None
+    });
+    assert_eq!(chosen, Some(new));
+    assert!(!probed);
+}
+
 /// On a computer with the Claude desktop app (run by hand: `cargo test --lib real_desktop_copy --
 /// --ignored --nocapture`): with PATH and the installers' folders taken out of the search, the
 /// desktop app's own Claude Code is found and runs for the bare name, and `auth login` from it
