@@ -181,8 +181,9 @@ pub fn find_in(provider: Provider, places: &Places) -> Option<Found> {
     }
 }
 
-/// Finds the Google Antigravity CLI (`agy`) on Windows: on PATH, in `%USERPROFILE%\.gemini\bin`,
-/// `%LOCALAPPDATA%\agy\bin`, `%USERPROFILE%\.local\bin`, or `ANTIGRAVITY_CLI_PATH`.
+/// Finds the Google Antigravity CLI (`agy`) on Windows: `ANTIGRAVITY_CLI_PATH` if set, otherwise
+/// the highest-versioned copy across `%USERPROFILE%\.gemini\bin`, PATH, `%LOCALAPPDATA%\agy\bin`,
+/// WinGet Links, `%USERPROFILE%\.local\bin`, and `%APPDATA%\npm`.
 pub fn find_antigravity() -> Option<PathBuf> {
     if let Some(explicit) = std::env::var_os("ANTIGRAVITY_CLI_PATH").filter(|v| !v.is_empty()) {
         let p = PathBuf::from(explicit);
@@ -194,8 +195,11 @@ pub fn find_antigravity() -> Option<PathBuf> {
 }
 
 pub fn find_antigravity_in(places: &Places) -> Option<PathBuf> {
-    // Antigravity itself keeps %USERPROFILE%\.gemini\bin\agy.exe updated (supporting `agy usage --json`),
-    // while package-manager installs on PATH (such as WinGet) can lag behind. Check ~/.gemini/bin first.
+    let candidates = antigravity_candidates(places);
+    select_antigravity(candidates, probe_antigravity_version)
+}
+
+fn antigravity_candidates(places: &Places) -> Vec<PathBuf> {
     let first = places.home.as_ref().map(|h| h.join(".gemini").join("bin"));
     let extra = [
         places.local.as_ref().map(|l| l.join("agy").join("bin")),
@@ -204,17 +208,89 @@ pub fn find_antigravity_in(places: &Places) -> Option<PathBuf> {
         places.roaming.as_ref().map(|r| r.join("npm")),
     ];
     let mut seen = HashSet::new();
+    let mut out = Vec::new();
     for dir in first.into_iter().chain(places.path.iter().cloned()).chain(extra.into_iter().flatten()) {
         if !seen.insert(key(&dir)) || !carriable(&dir) || !dir.is_dir() {
             continue;
         }
         if let Some(exe) = in_dir(&dir, "agy", &places.pathext) {
             if !app_folder(&dir, places.local.as_deref()) {
-                return Some(exe);
+                out.push(exe);
             }
         }
     }
+    out
+}
+
+fn select_antigravity<F>(candidates: Vec<PathBuf>, mut probe: F) -> Option<PathBuf>
+where
+    F: FnMut(&Path) -> Option<Vec<u64>>,
+{
+    if candidates.len() <= 1 {
+        return candidates.into_iter().next();
+    }
+    let mut best: Option<(Option<Vec<u64>>, PathBuf)> = None;
+    for exe in candidates {
+        let ver = probe(&exe);
+        let replace = match &best {
+            None => true,
+            Some((best_ver, _)) => match (&ver, best_ver) {
+                (Some(v), Some(bv)) => v > bv,
+                (Some(_), None) => true,
+                _ => false,
+            },
+        };
+        if replace {
+            best = Some((ver, exe));
+        }
+    }
+    best.map(|(_, exe)| exe)
+}
+
+fn parse_antigravity_version(text: &str) -> Option<Vec<u64>> {
+    for token in text.split_whitespace() {
+        let stripped = token.strip_prefix('v').or_else(|| token.strip_prefix('V')).unwrap_or(token);
+        let parts = version_number(stripped);
+        if !parts.is_empty() {
+            return Some(parts);
+        }
+    }
     None
+}
+
+fn probe_antigravity_version(exe: &Path) -> Option<Vec<u64>> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, SystemTime};
+
+    type CacheKey = (PathBuf, Option<u64>, Option<SystemTime>);
+    static CACHE: OnceLock<Mutex<HashMap<CacheKey, Option<Vec<u64>>>>> = OnceLock::new();
+    let meta = std::fs::metadata(exe).ok();
+    let cache_key = (
+        exe.to_path_buf(),
+        meta.as_ref().map(|m| m.len()),
+        meta.as_ref().and_then(|m| m.modified().ok()),
+    );
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(cached) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&cache_key) {
+        return cached.clone();
+    }
+    let mut cmd = crate::sources::command(&exe.to_string_lossy());
+    cmd.args(["--version"])
+        .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
+    let out = crate::sources::output_within(&mut cmd, Duration::from_secs(3));
+    let Some(out) = out else {
+        return None;
+    };
+    let parsed = if out.status.success() {
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        parse_antigravity_version(&stdout).or_else(|| parse_antigravity_version(&stderr))
+    } else {
+        None
+    };
+    cache.lock().unwrap_or_else(|e| e.into_inner()).insert(cache_key, parsed.clone());
+    parsed
 }
 
 /// Official `@google/gemini-cli` installed-app OAuth client ID.
