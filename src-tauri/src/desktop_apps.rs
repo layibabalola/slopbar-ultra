@@ -12,10 +12,16 @@
 //!   `auth.json`: it is signed in to whatever the CLI on Windows is. Switching the CLI switches
 //!   it too, once the app reloads its sign-in (restarting it does).
 //!
-//! Neither app offers a supported way for another program to sign it in or out (Claude's
-//! `claude://` links open chats and sessions only), so switching the desktop app is a guided
-//! step: SlopBar opens the app, names the account to sign in with, and watches for it to change
-//! (see `Guide`).
+//! Neither app offers a documented command-line flag to sign in to a specific account, so when
+//! switching accounts with `switch_desktop` enabled:
+//! - **Claude Desktop** is closed cleanly, its auth/session artifacts (`lastKnownAccountUuid` and
+//!   `oauth:*` keys in `config.json`, plus Chromium `Cookies`, `Local Storage`, `Session Storage`,
+//!   `IndexedDB`, and `WebStorage` — never `claude_desktop_config.json`) are cleared, and the app
+//!   is relaunched straight to its sign-in screen. SlopBar never logs, stores, or transmits any
+//!   cookie/token value, and watches `lastKnownAccountUuid` until the user completes sign-in.
+//! - **The Codex app** shares `~/.codex/auth.json` with the Windows CLI, so SlopBar restarts the
+//!   running Codex desktop GUI app (never a terminal's standalone `codex.exe` CLI) so it picks up
+//!   the new account immediately.
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -209,8 +215,216 @@ pub enum DesktopSwitch {
     Already,
     /// It shares the CLI's sign-in, now switched; it uses the account once it reloads (restart).
     Shared,
+    /// It shares the CLI's sign-in, and SlopBar restarted the running Codex desktop app.
+    Restarted,
     /// SlopBar opened it for the user to sign in with `expected`, and watches for that.
     Guided { expected: String },
+    /// SlopBar signed Claude Desktop out, cleared its auth session (preserving MCP config), and
+    /// relaunched it to trigger re-auth as `expected`, watching for it to sign in.
+    SignedOut { expected: String },
+}
+
+/// Removes only authentication/session keys (`lastKnownAccountUuid` and `oauth:*`) from Claude
+/// Desktop's `config.json` text. Returns `Some(updated)` only when at least one key was removed.
+/// Never logs or returns secret values.
+pub fn strip_claude_auth_keys(text: &str) -> Option<String> {
+    let mut value: serde_json::Value = serde_json::from_str(text).ok()?;
+    let obj = value.as_object_mut()?;
+    let to_remove: Vec<String> = obj
+        .keys()
+        .filter(|k| k.as_str() == "lastKnownAccountUuid" || k.starts_with("oauth:"))
+        .cloned()
+        .collect();
+    if to_remove.is_empty() {
+        return None;
+    }
+    for key in to_remove {
+        obj.remove(&key);
+    }
+    serde_json::to_string_pretty(&value).ok()
+}
+
+/// Classic and MSIX data directories where Claude Desktop stores `config.json` and Chromium
+/// session storage (roaming and local).
+fn claude_data_dirs() -> Vec<PathBuf> {
+    let mut out = vec![];
+    if let Some(roaming) = std::env::var_os("APPDATA") {
+        out.push(PathBuf::from(roaming).join("Claude"));
+    }
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        let local = PathBuf::from(local);
+        out.push(local.join("Claude"));
+        let packages = local.join("Packages");
+        if let Ok(entries) = std::fs::read_dir(&packages) {
+            for e in entries.flatten() {
+                let name = e.file_name().to_string_lossy().to_string();
+                if name.starts_with("Claude_") {
+                    out.push(e.path().join("LocalCache").join("Roaming").join("Claude"));
+                    out.push(e.path().join("LocalCache").join("Local").join("Claude"));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Clears Claude Desktop auth/session state inside `dir` while preserving `claude_desktop_config.json`
+/// and all non-auth keys in `config.json`. Missing files and folders are ignored.
+pub fn clear_claude_dir(dir: &std::path::Path) -> std::io::Result<()> {
+    if !dir.is_dir() {
+        return Ok(());
+    }
+    let config_path = dir.join("config.json");
+    if let Ok(text) = std::fs::read_to_string(&config_path) {
+        if let Some(updated) = strip_claude_auth_keys(&text) {
+            let tmp = dir.join(".config.json.slopbar-tmp");
+            std::fs::write(&tmp, updated)?;
+            if let Err(e) = std::fs::rename(&tmp, &config_path) {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e);
+            }
+        }
+    }
+    // Chromium session & cookie stores only; never touch claude_desktop_config.json or logs.
+    for rel in [
+        "Network/Cookies",
+        "Network/Cookies-journal",
+        "Cookies",
+        "Cookies-journal",
+        "Local Storage",
+        "Session Storage",
+        "IndexedDB",
+        "WebStorage",
+    ] {
+        let path = dir.join(rel);
+        if path.is_dir() {
+            let _ = std::fs::remove_dir_all(&path);
+        } else if path.is_file() {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+    Ok(())
+}
+
+/// Stops running Claude Desktop GUI processes (matching its install paths so the standalone
+/// `claude.exe` CLI is never touched). Returns `true` if any were found.
+#[cfg(windows)]
+fn stop_claude() -> bool {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let script = r#"
+$procs = Get-CimInstance Win32_Process -Filter "Name='Claude.exe' OR Name='claude.exe'" | Where-Object {
+    $_.ExecutablePath -and (
+        $_.ExecutablePath -match 'AnthropicClaude' -or
+        $_.ExecutablePath -match 'WindowsApps\\Claude_' -or
+        $_.ExecutablePath -match '\\Programs\\Claude\\'
+    )
+}
+if (-not $procs) { exit 0 }
+foreach ($p in $procs) {
+    $gp = Get-Process -Id $p.ProcessId -ErrorAction SilentlyContinue
+    if ($gp) { [void]$gp.CloseMainWindow() }
+}
+Start-Sleep -Milliseconds 1200
+foreach ($p in $procs) {
+    Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue
+}
+for ($i = 0; $i -lt 10; $i++) {
+    $alive = $procs | Where-Object { Get-Process -Id $_.ProcessId -ErrorAction SilentlyContinue }
+    if (-not $alive) { break }
+    Start-Sleep -Milliseconds 200
+}
+Write-Output 'stopped'
+"#;
+    std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", script])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).contains("stopped"))
+        .unwrap_or(false)
+}
+
+/// Signs Claude Desktop out by closing it, clearing its auth/session state (preserving
+/// `claude_desktop_config.json`), and relaunching it to trigger re-auth.
+pub fn sign_out_claude() -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        let _ = stop_claude();
+        let mut last_err = None;
+        for dir in claude_data_dirs() {
+            if let Err(e) = clear_claude_dir(&dir) {
+                last_err = Some(e);
+            }
+        }
+        let open = open_claude();
+        if let Some(err) = last_err {
+            return Err(err);
+        }
+        open
+    }
+    #[cfg(not(windows))]
+    {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+}
+
+/// Restarts the running Codex desktop GUI app so it picks up the newly switched
+/// `~/.codex/auth.json`. Never touches a standalone `codex.exe` CLI process.
+/// Returns `true` if the Codex desktop app was running and was restarted.
+pub fn restart_codex() -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let script = r#"
+$procs = Get-CimInstance Win32_Process -Filter "Name='Codex.exe' OR Name='codex.exe'" | Where-Object {
+    $_.ExecutablePath -and (
+        $_.ExecutablePath -match 'WindowsApps\\OpenAI\.Codex_' -or
+        ($_.ExecutablePath -match 'OpenAI\\Codex\\' -and $_.ExecutablePath -notmatch '\\bin\\codex\.exe$')
+    )
+}
+if (-not $procs) { exit 0 }
+$main = $procs | ForEach-Object { Get-Process -Id $_.ProcessId -ErrorAction SilentlyContinue } | Where-Object { $_ -and $_.MainWindowHandle -ne 0 } | Select-Object -First 1
+$exe = if ($main -and $main.Path) { $main.Path } else { ($procs | Select-Object -First 1).ExecutablePath }
+foreach ($p in $procs) {
+    $gp = Get-Process -Id $p.ProcessId -ErrorAction SilentlyContinue
+    if ($gp) { [void]$gp.CloseMainWindow() }
+}
+Start-Sleep -Milliseconds 1200
+foreach ($p in $procs) {
+    Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue
+}
+for ($i = 0; $i -lt 10; $i++) {
+    $alive = $procs | Where-Object { Get-Process -Id $_.ProcessId -ErrorAction SilentlyContinue }
+    if (-not $alive) { break }
+    Start-Sleep -Milliseconds 200
+}
+if ($exe -match 'WindowsApps\\(OpenAI\.Codex_[^\\]+)') {
+    $pkg = Get-AppxPackage -Name 'OpenAI.Codex' -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($pkg) {
+        $appId = (Get-AppxPackageManifest $pkg -ErrorAction SilentlyContinue).Package.Applications.Application | Select-Object -First 1 -ExpandProperty Id -ErrorAction SilentlyContinue
+        if (-not $appId) { $appId = 'App' }
+        Start-Process explorer.exe "shell:AppsFolder\$($pkg.PackageFamilyName)!$appId"
+        Write-Output 'restarted'
+        exit 0
+    }
+}
+if ($exe -and (Test-Path $exe)) {
+    Start-Process -FilePath $exe
+    Write-Output 'restarted'
+}
+"#;
+        std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", script])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).contains("restarted"))
+            .unwrap_or(false)
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
 }
 
 /// Opens Claude Desktop through its documented `claude://` link (a new chat), the one supported
@@ -341,5 +555,43 @@ mod tests {
         let mut list = vec![account(Provider::Claude, "u1:o1", "a@example.invalid", &[]), account(Provider::Claude, "u1:o2", "a@example.invalid", &["Windows"])];
         apply(&mut list, &Apps { claude: Some(Signed::ClaudeAccount("u1".into())), codex: None, codex_elsewhere: false });
         assert!(list[1].desktop && !list[0].desktop && list[1].seats.is_none());
+    }
+
+    #[test]
+    fn strips_only_auth_keys_from_claude_config() {
+        let raw = r#"{"lastKnownAccountUuid":"abc-123","oauth:tokenCache":"secret","theme":"dark","locale":"en"}"#;
+        let updated = strip_claude_auth_keys(raw).expect("should strip auth keys");
+        let v: serde_json::Value = serde_json::from_str(&updated).unwrap();
+        assert!(v.get("lastKnownAccountUuid").is_none());
+        assert!(v.get("oauth:tokenCache").is_none());
+        assert_eq!(v["theme"], "dark");
+        assert_eq!(v["locale"], "en");
+        assert!(strip_claude_auth_keys(r#"{"theme":"dark"}"#).is_none());
+    }
+
+    #[test]
+    fn clear_claude_dir_preserves_mcp_config_and_removes_session_files() {
+        let dir = std::env::temp_dir().join(format!("slopbar-claude-clear-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("Network")).unwrap();
+        std::fs::create_dir_all(dir.join("Local Storage/leveldb")).unwrap();
+        std::fs::write(dir.join("config.json"), r#"{"lastKnownAccountUuid":"u1","oauth:x":"t","keep":true}"#).unwrap();
+        std::fs::write(dir.join("claude_desktop_config.json"), r#"{"mcpServers":{"demo":{}}}"#).unwrap();
+        std::fs::write(dir.join("Network/Cookies"), "fake").unwrap();
+        std::fs::write(dir.join("Local Storage/leveldb/0001.ldb"), "fake").unwrap();
+
+        clear_claude_dir(&dir).unwrap();
+
+        assert!(!dir.join("Network/Cookies").exists());
+        assert!(!dir.join("Local Storage").exists());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("claude_desktop_config.json")).unwrap(),
+            r#"{"mcpServers":{"demo":{}}}"#
+        );
+        let cfg: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dir.join("config.json")).unwrap()).unwrap();
+        assert!(cfg.get("lastKnownAccountUuid").is_none());
+        assert!(cfg.get("oauth:x").is_none());
+        assert_eq!(cfg["keep"], true);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

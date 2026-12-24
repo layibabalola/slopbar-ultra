@@ -208,9 +208,9 @@ pub struct Settings {
     /// whose own monitoring sign-in ended shows this one's (`roster::Reading`). Others' readings and
     /// use are shown either way.
     pub share_readings: bool,
-    /// Use (and switch_account) also moves this machine's desktop app onto the account: guided for
-    /// Claude Desktop (it has no supported way to be signed in from outside), and a reminder to
-    /// restart the Codex app, which shares the CLI's sign-in (see `desktop_apps`). Off until proven.
+    /// Use (and switch_account) also moves this machine's desktop app onto the account: signs out
+    /// and relaunches Claude Desktop to trigger re-auth (preserving MCP config), and restarts the
+    /// Codex app so it picks up the switched `~/.codex/auth.json` (see `desktop_apps`).
     pub switch_desktop: bool,
     /// A sharing setup (here, or one this computer finishes for another) opens Dropbox's page in
     /// the default browser by itself. Off: it waits for the notification or the setup's button.
@@ -348,7 +348,7 @@ impl Default for Settings {
             signin_window: crate::signin::Window::Profile,
             account_roster: false,
             share_readings: true,
-            switch_desktop: false,
+            switch_desktop: true,
             sharing_open_browser: true,
         }
     }

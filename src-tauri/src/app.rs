@@ -627,9 +627,10 @@ async fn agent_switch(app: &AppHandle, provider: Provider, id: String) -> Result
 static DESKTOP_GUIDE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// After a manual switch to `id`: moves this machine's desktop app onto it too, when the user
-/// turned that on, by the only supported means (see `desktop_apps`). Claude Desktop is opened for
-/// the user to sign in with the named account and watched until it reports it; the Codex app
-/// already shares the switched sign-in and only needs a restart, which is left to the user.
+/// turned that on (see `desktop_apps`). Claude Desktop is signed out cleanly (preserving
+/// `claude_desktop_config.json`), relaunched straight to its sign-in screen, and watched until it
+/// reports the new account; the Codex app shares `~/.codex/auth.json` and is restarted when
+/// running so it picks up the switched sign-in immediately.
 async fn switch_desktop(app: &AppHandle, provider: Provider, id: &str) -> desktop_apps::DesktopSwitch {
     use desktop_apps::{DesktopSwitch, Signed};
     let settings = app.state::<AppState>().settings.lock().unwrap().clone();
@@ -644,9 +645,16 @@ async fn switch_desktop(app: &AppHandle, provider: Provider, id: &str) -> deskto
     match apps.get(provider) {
         None => DesktopSwitch::NotInstalled,
         Some(Signed::SharesCli) => {
-            let _ = crate::notify::notify(app.clone(), crate::i18n::t(&lang, "codexRestartTitle", &[("name", &name)]),
-                crate::i18n::t(&lang, "codexRestartBody", &[("name", &name)]), None, None);
-            DesktopSwitch::Shared
+            let restarted = tauri::async_runtime::spawn_blocking(desktop_apps::restart_codex)
+                .await
+                .unwrap_or(false);
+            if restarted {
+                DesktopSwitch::Restarted
+            } else {
+                let _ = crate::notify::notify(app.clone(), crate::i18n::t(&lang, "codexRestartTitle", &[("name", &name)]),
+                    crate::i18n::t(&lang, "codexRestartBody", &[("name", &name)]), None, None);
+                DesktopSwitch::Shared
+            }
         }
         Some(Signed::ClaudeAccount(current)) => {
             let Some(uuid) = id.split(':').next().filter(|u| !id.starts_with("token:") && !u.is_empty()).map(String::from) else {
@@ -655,7 +663,13 @@ async fn switch_desktop(app: &AppHandle, provider: Provider, id: &str) -> deskto
             if *current == uuid {
                 return DesktopSwitch::Already;
             }
-            let _ = desktop_apps::open_claude();
+            let signed_out = tauri::async_runtime::spawn_blocking(desktop_apps::sign_out_claude)
+                .await
+                .map(|r| r.is_ok())
+                .unwrap_or(false);
+            if !signed_out {
+                let _ = desktop_apps::open_claude();
+            }
             let _ = crate::notify::notify(app.clone(), crate::i18n::t(&lang, "desktopGuideTitle", &[("name", &name)]),
                 crate::i18n::t(&lang, "desktopGuideBody", &[("name", &name)]), None, None);
             let (watcher, done_name) = (app.clone(), name.clone());
@@ -669,7 +683,11 @@ async fn switch_desktop(app: &AppHandle, provider: Provider, id: &str) -> deskto
                     do_refresh(&watcher).await;
                 }
             });
-            DesktopSwitch::Guided { expected: name }
+            if signed_out {
+                DesktopSwitch::SignedOut { expected: name }
+            } else {
+                DesktopSwitch::Guided { expected: name }
+            }
         }
     }
 }
@@ -1102,8 +1120,85 @@ async fn switch_to(app: &AppHandle, provider: Provider, id: String, auto: bool) 
     Ok(())
 }
 
+/// Whether switching to `(provider, id)` requires a fresh CLI sign-in because the saved login
+/// is missing from the vault, has expired (`cli_ends_at <= now`), or was rejected by the provider.
+fn needs_cli_reauth(app: &AppHandle, provider: Provider, id: &str) -> (bool, bool, Option<String>) {
+    let in_vault = accounts::load_slots().iter().any(|s| s.provider == provider && s.id == id);
+    let snapshot = app.state::<AppState>().snapshot.lock().unwrap().clone();
+    let acct = snapshot.accounts.iter().find(|a| a.provider == provider && a.id == id);
+    let email = acct.and_then(|a| a.email.clone());
+    let expired_or_rejected = acct.is_some_and(|a| {
+        a.cli_rejected || a.cli_ends_at.is_some_and(|t| t <= chrono::Utc::now())
+    });
+    (!in_vault || expired_or_rejected, in_vault, email)
+}
+
+/// Logs out the current CLI account (after capturing refreshed tokens), starts the CLI sign-in
+/// flow for `(provider, id)` with email prefill, and automatically switches the CLI once that
+/// sign-in completes. For Claude, Claude Desktop is signed out right away so both re-auth flows
+/// can happen together; for Codex, the desktop app shares `~/.codex/auth.json` so it is restarted
+/// once after the new login is saved and switched (respecting `settings.switch_desktop`).
+async fn reauth_and_switch(app: AppHandle, provider: Provider, id: String, in_vault: bool, email: Option<String>) -> Result<(), String> {
+    {
+        let ops = &app.state::<AppState>().account_operations;
+        if ops.busy(monitoring::SIGN_IN)
+            || ops.busy(&format!("{}:add-account", provider.name()))
+            || ops.busy(&format!("{}:{id}", provider.name()))
+        {
+            return Err("monitor_sign_in_busy".into());
+        }
+    }
+    let found = app.state::<AppState>().sources.lock().unwrap().clone();
+    let _ = tauri::async_runtime::spawn_blocking(move || accounts::logout(&found, provider))
+        .await
+        .map_err(|e| e.to_string())??;
+    if provider == Provider::Claude {
+        switch_desktop(&app, provider, &id).await;
+    }
+    let step = bulk::Step {
+        kind: if in_vault { bulk::Kind::Renew } else { bulk::Kind::Add },
+        target: bulk::Target {
+            provider,
+            id: id.clone(),
+            account: account_label(&app, provider, &id),
+            ended: None,
+        },
+        email,
+        machine: None,
+    };
+    let opens = Opens::own(&app);
+    tauri::async_runtime::spawn(async move {
+        let saved = add_expected(&app, &step, &opens).await;
+        drop(opens);
+        match saved {
+            Ok(true) => {
+                if let Err(err) = switch_to(&app, provider, id.clone(), false).await {
+                    let _ = crate::notify::notify(app.clone(), format!("Could not switch {} CLI", provider.key()), err, None, None);
+                } else if provider == Provider::Codex {
+                    switch_desktop(&app, provider, &id).await;
+                }
+                do_refresh(&app).await;
+            }
+            Ok(false) => {
+                let _ = crate::notify::notify(app.clone(), "CLI sign-in was not applied".to_string(), "The account changed or was removed before sign-in finished.".into(), None, None);
+                do_refresh(&app).await;
+            }
+            Err(err) => {
+                let _ = crate::notify::notify(app.clone(), "CLI sign-in did not complete".to_string(), err, None, None);
+                do_refresh(&app).await;
+            }
+        }
+    });
+    Ok(())
+}
+
 #[tauri::command]
 async fn switch_account(app: AppHandle, provider: Provider, id: String) -> Result<Snapshot, String> {
+    let (reauth, in_vault, email) = needs_cli_reauth(&app, provider, &id);
+    if reauth {
+        reauth_and_switch(app.clone(), provider, id, in_vault, email).await?;
+        return Ok(do_refresh(&app).await);
+    }
     switch_to(&app, provider, id.clone(), false).await?;
     switch_desktop(&app, provider, &id).await;
     Ok(do_refresh(&app).await)
@@ -5202,8 +5297,9 @@ mod sign_in_tests {
         assert_eq!(count(readiness, "pairing::assess("), 1, "readiness assesses once, with the sign-in window it read\n{readiness}");
         assert!(matches!((find(readiness, report), find(readiness, assessed)), (Some(read), Some(assess)) if read < assess),
             "readiness assesses with the sign-in window it read, which says whether this computer's own sign-ins need Edge or Chrome\n{readiness}");
-        // A window of its own only outside a run: Add account's, and a monitoring sign-in's given none.
-        assert_eq!(places(&code, "Opens::own(").len(), 2, "Opens::own is called only by Add account and by a monitoring sign-in given no window");
+        // A window of its own only outside a run: Add account's, a monitoring sign-in's given none,
+        // and Use re-authenticating a missing/expired CLI sign-in.
+        assert_eq!(places(&code, "Opens::own(").len(), 3, "Opens::own is called only by Add account, a monitoring sign-in given no window, and reauth_and_switch");
         let add = function(&code, "app.rs", "async fn start_add_account(", T);
         assert!(has(add, "let opens = Opens::own(&app);"), "{add}");
         let monitoring = function(&code, "app.rs", "async fn start_monitoring_login(", T);

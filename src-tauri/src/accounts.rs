@@ -326,6 +326,57 @@ fn write_login(slot: &Slot, source: &Source) -> std::io::Result<()> {
     }
 }
 
+/// Clears the active CLI sign-in for `provider` at `source`, preserving unrelated config and history.
+pub fn clear_login_in(provider: Provider, source: &Source) -> std::io::Result<()> {
+    match provider {
+        Provider::Claude => {
+            let path = source.claude_dir().join(".credentials.json");
+            if path.exists() {
+                let mut creds = read_json(&path).ok_or_else(|| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidData, "unreadable .credentials.json")
+                })?;
+                if let Some(obj) = creds.as_object_mut() {
+                    let changed = obj.remove("claudeAiOauth").is_some() | obj.remove("organizationUuid").is_some();
+                    if changed {
+                        write_json(&path, &creds)?;
+                    }
+                }
+            }
+            let config = source.claude_json();
+            if config.exists() {
+                let mut cfg = read_json(&config).ok_or_else(|| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidData, "unreadable .claude.json")
+                })?;
+                if let Some(obj) = cfg.as_object_mut() {
+                    if obj.remove("oauthAccount").is_some() {
+                        write_json(&config, &cfg)?;
+                    }
+                }
+            }
+            Ok(())
+        }
+        Provider::Codex => {
+            let path = source.codex_dir().join("auth.json");
+            match std::fs::remove_file(&path) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(e),
+            }
+        }
+    }
+}
+
+/// Captures the outgoing account's live login back to the vault, then clears the live CLI sign-in
+/// for `provider` across every installed source so the old account is logged out before re-auth.
+pub fn logout(sources: &[Source], provider: Provider) -> Result<(), String> {
+    capture(sources);
+    let _guard = VAULT.lock().unwrap();
+    for source in sources.iter().filter(|s| installed(provider, s)) {
+        clear_login_in(provider, source).map_err(|e| format!("{}: {e}", source.label))?;
+    }
+    Ok(())
+}
+
 /// Whether the provider's CLI has been used at `source` (its config dir exists).
 fn installed(provider: Provider, source: &Source) -> bool {
     match provider {
@@ -1826,5 +1877,43 @@ mod profile_tests {
         save_slot_in(&vault.0, &claude("SYNTH-REFRESH-LATEST", 3_000)).unwrap();
         assert_eq!(files(&vault.0).len(), 1);
         assert_eq!(stored(&vault.0, &claude("x", 0)).as_deref(), Some("SYNTH-REFRESH-LATEST"));
+    }
+
+    #[test]
+    fn clear_login_in_removes_only_account_fields() {
+        let dir = TempDir::new();
+        let claude_dir = dir.0.join(".claude");
+        let codex_dir = dir.0.join(".codex");
+        std::fs::create_dir_all(&claude_dir).unwrap();
+        std::fs::create_dir_all(&codex_dir).unwrap();
+        std::fs::write(
+            claude_dir.join(".credentials.json"),
+            r#"{"claudeAiOauth":{"accessToken":"t"},"organizationUuid":"org-1","keepMe":42}"#,
+        ).unwrap();
+        std::fs::write(
+            dir.0.join(".claude.json"),
+            r#"{"oauthAccount":{"accountUuid":"u1"},"theme":"dark"}"#,
+        ).unwrap();
+        std::fs::write(codex_dir.join("auth.json"), r#"{"tokens":{}}"#).unwrap();
+
+        let source = Source {
+            label: "Windows".into(),
+            home: dir.0.clone(),
+            claude_dir: None,
+            codex_dir: None,
+            distro: None,
+            native_home: String::new(),
+        };
+        clear_login_in(Provider::Claude, &source).unwrap();
+        clear_login_in(Provider::Codex, &source).unwrap();
+
+        let creds: Value = serde_json::from_str(&std::fs::read_to_string(claude_dir.join(".credentials.json")).unwrap()).unwrap();
+        assert!(creds.get("claudeAiOauth").is_none());
+        assert!(creds.get("organizationUuid").is_none());
+        assert_eq!(creds["keepMe"], 42);
+        let cfg: Value = serde_json::from_str(&std::fs::read_to_string(dir.0.join(".claude.json")).unwrap()).unwrap();
+        assert!(cfg.get("oauthAccount").is_none());
+        assert_eq!(cfg["theme"], "dark");
+        assert!(!codex_dir.join("auth.json").exists());
     }
 }
