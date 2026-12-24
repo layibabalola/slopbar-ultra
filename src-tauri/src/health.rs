@@ -179,6 +179,7 @@ pub struct Inputs<'a> {
     pub notifications: Notifications,
     /// Settings: Connect monitoring automatically.
     pub auto_connect: bool,
+    pub desktop: crate::settings::DesktopPreferences,
     /// Saved sign-ins still stored as plaintext (see `accounts::migrate_vault`).
     pub vault_plaintext: usize,
     /// SlopBar's processes in this Windows session, when they could be listed.
@@ -337,6 +338,7 @@ fn label(p: Provider) -> &'static str {
     match p {
         Provider::Claude => "Claude",
         Provider::Codex => "Codex",
+        Provider::Gemini => "Gemini",
     }
 }
 
@@ -359,7 +361,7 @@ fn check(id: impl Into<String>, status: Status, title: impl Into<String>, reason
 fn sign_in_limit(p: Provider) -> &'static str {
     match p {
         Provider::Claude => "Claude ends every sign-in about 30 days after it is made, and renewing cannot extend it.",
-        Provider::Codex => "The provider ends each sign-in on the date it set when it was made, and renewing cannot extend it.",
+        Provider::Codex | Provider::Gemini => "The provider ends each sign-in on the date it set when it was made, and renewing cannot extend it.",
     }
 }
 
@@ -425,7 +427,7 @@ fn cli_sign_ins(accounts: &[AccountUsage], other_computers: usize, now: DateTime
         let Some(at) = a.cli_ends_at else { continue };
         let id = format!("cli_signin:{}:{}", a.provider.key(), a.id);
         if a.active {
-            let cli = match a.provider { Provider::Claude => "claude /login", Provider::Codex => "codex login" };
+            let cli = match a.provider { Provider::Claude => "claude /login", Provider::Codex => "codex login", Provider::Gemini => "gemini" };
             if at <= now {
                 rows.push(check(id, Status::Problem, format!("{}: CLI sign-in ended", name(a)),
                     format!("{} The CLI's own sign-in, in use now, ended {}: the CLI stops until it signs in again. Run `{cli}`, or Use another account; the CLI manages this sign-in, so SlopBar leaves it alone.",
@@ -620,7 +622,7 @@ pub fn checks(inputs: &Inputs, now: DateTime<Utc>) -> Report {
     // the one in use; Sign in all accounts makes a new one for an account not in use.
     // Not in use, it is a warning, as a saved sign-in that ended is: nothing fails until a switch.
     for a in inputs.accounts.iter().filter(|a| a.cli_rejected) {
-        let cli = match a.provider { Provider::Claude => "claude /login", Provider::Codex => "codex login" };
+        let cli = match a.provider { Provider::Claude => "claude /login", Provider::Codex => "codex login", Provider::Gemini => "gemini" };
         let (status, how, fix) = if a.active {
             (Status::Problem, format!("Run `{cli}` to sign the CLI in again; the CLI manages that sign-in."), Fix::OpenSettings { page: "accounts" })
         } else if crate::bulk::rejected_claude_login(a) && !a.id.starts_with("token:") {
@@ -759,7 +761,8 @@ pub fn checks(inputs: &Inputs, now: DateTime<Utc>) -> Report {
 
     // The CLI and the desktop app on this machine on different accounts (one check per app).
     let mut drifted = vec![];
-    for a in inputs.accounts.iter().filter(|a| a.active && !a.desktop) {
+    for a in inputs.accounts.iter().filter(|a| a.active && !a.desktop
+        && inputs.desktop.mode(a.provider) != crate::settings::DesktopMode::Separate) {
         let Some(d) = &a.seats else { continue };
         if drifted.contains(&a.provider) {
             continue;
@@ -769,7 +772,7 @@ pub fn checks(inputs: &Inputs, now: DateTime<Utc>) -> Report {
         let desktop = d.desktop.as_deref().map_or_else(|| "an account SlopBar does not have".into(), |n| crate::mcp::clipped(n, crate::mcp::NAME_ROOM));
         checks.push(check(format!("desktop_drift:{}", a.provider.key()), Status::Warning,
             format!("{} and the CLI use different accounts", d.app),
-            format!("CLI: {} · Desktop: {desktop}. Sign {} in with the CLI's account from its own account menu, or use another account with \"Use also switches the desktop app\" on to move both.",
+            format!("CLI: {} · Desktop: {desktop}. Sign {} in with the CLI's account from its own account menu.",
                 crate::mcp::clipped(d.cli.as_deref().unwrap_or_default(), crate::mcp::NAME_ROOM), d.app),
             Some(Fix::OpenSettings { page: "accounts" })));
     }
@@ -841,6 +844,7 @@ mod tests {
         journal: Journal,
         notifications: Notifications,
         auto_connect: bool,
+        desktop: crate::settings::DesktopPreferences,
         vault_plaintext: usize,
         processes: Option<crate::instance::Processes>,
         disk: Option<Disk>,
@@ -860,6 +864,7 @@ mod tests {
                 journal: Journal { started: true, write_attempts: 4, storage_errors: 0, last_write_ok: Some(true), history_unreadable: false },
                 notifications: Notifications { registered: Some(true), app_enabled: None, system_enabled: None, any_wanted: true },
                 auto_connect: true,
+                desktop: Default::default(),
                 vault_plaintext: 0,
                 processes: Some(crate::instance::Processes { instances: 1, mcp_servers: 3 }),
                 disk: None,
@@ -870,6 +875,7 @@ mod tests {
 
         fn run(&self) -> Report {
             checks(&Inputs { accounts: &self.accounts, monitoring: &self.monitoring, refresh_minutes: 5, last_success: self.last_success,
+                desktop: self.desktop,
                 door: self.door, sharing: &self.sharing, roster: self.roster, journal: self.journal, notifications: self.notifications, auto_connect: self.auto_connect,
                 vault_plaintext: self.vault_plaintext, processes: self.processes, disk: self.disk, wsl: self.wsl.clone(), other_computers: self.other_computers }, now())
         }
@@ -1574,6 +1580,14 @@ mod tests {
         let c = r.checks.iter().find(|c| c.id.starts_with("desktop_drift:")).unwrap();
         assert_eq!(c.status, Status::Warning);
         assert!(c.reason.starts_with("CLI: a · Desktop: an account SlopBar does not have"), "{}", c.reason);
+        case.desktop.claude_desktop.mode = crate::settings::DesktopMode::Separate;
+        assert!(case.run().checks.iter().all(|c| !c.id.starts_with("desktop_drift:")));
+        case.accounts[1].provider = Provider::Gemini;
+        case.accounts[1].active = true;
+        case.accounts[1].seats = Some(crate::model::SeatDrift { app: "Antigravity".into(), cli: Some("b".into()), desktop: None });
+        let report = case.run();
+        assert_eq!(find(&report, "desktop_drift:gemini").status, Status::Warning);
+        assert!(report.checks.iter().all(|c| c.id != "desktop_drift:claude"));
     }
 
     #[test]

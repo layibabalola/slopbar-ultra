@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 // i18n.js sets the page language on load.
 globalThis.document ??= { documentElement: {} };
 const { t, setLanguage, shortDate, shortDay, setThisMachine, setSharing, windowResetText, placesText, compactPlaces, overlapText, shownReading, duration, currentWindows, coveredMonitoring, resetSince, resetText, groupResets } = await import("../src/i18n.js");
-const { accountTip, accountTipLines, adviceText, cliSignInText } = await import("../src/accounttext.js");
+const { accountTip, accountTipLines, adviceText, cliSignInText, driftLines, switchFeedback } = await import("../src/accounttext.js");
 const { sparkline, sparklineText } = await import("../src/sparkline.js");
 setLanguage("en");
 setThisMachine("DESK-1");
@@ -18,6 +18,44 @@ const test = (name, fn) => {
 };
 
 const HOUR = 3600000;
+
+test("Use distinguishes a failed, pending, expired and confirmed CLI selection", () => {
+  const row = { provider: "claude", id: "a", active: true };
+  const feedback = (held, extra) => switchFeedback({ accounts: [row], switched_to_requested: held, ...extra }, "claude", "a");
+  assert.equal(feedback(false), t("switch_not_held"));
+  assert.equal(feedback(null), t("switch_unverified"));
+  assert.equal(feedback(true, { cli_signin_ended_at: "2020-01-01" }), t("cliSignInEnded"));
+  assert.equal(feedback(true), "");
+  row.active = false;
+  assert.equal(feedback(true), t("switch_unverified"));
+});
+
+test("one visible mismatch per provider names the CLI and desktop separately", () => {
+  const seats = { app: "Claude Desktop", cli: "alpha", desktop: "beta" };
+  const row = { provider: "claude", id: "a", active: true, seats };
+  const accounts = [row, { ...row, id: "b", active: false, desktop: true }];
+  assert.equal(driftLines(accounts), "Claude Desktop · Desktop app differs\nCLI: alpha · Desktop: beta");
+  assert.equal(switchFeedback({ accounts, switched_to_requested: true }, "claude", "a"), "CLI: alpha · Desktop: beta");
+  seats.desktop = null;
+  assert.ok(driftLines(accounts).includes(t("seatsUnknown")));
+  assert.equal(driftLines([{ ...row, seats: null }]), "");
+});
+
+test("a shared Codex login needs a restart and the Gemini prompt names Antigravity", () => {
+  const feedback = (provider, status) => switchFeedback({
+    accounts: [{ provider, id: "a", active: true, alias: "demo" }],
+    desktop: { status }, switched_to_requested: true,
+  }, provider, "a");
+  for (const [p, app] of [["codex", "ChatGPT"], ["claude", "Claude Desktop"], ["gemini", "Antigravity"]]) {
+    assert.ok(feedback(p, "switching").includes(app));
+    assert.ok(feedback(p, "sign_in_required").includes(app));
+  }
+  assert.match(feedback("codex", "shared"), /Restart the Codex app.*demo/);
+  assert.equal(switchFeedback({ accounts: [{ provider: "codex", id: "a", active: true, desktop: true }],
+    switched_to_requested: true, desktop: { status: "off" } }, "codex", "a"), "");
+  assert.match(feedback("gemini", "guided"), /Antigravity.*demo/);
+  assert.match(feedback("claude", "guided"), /Claude Desktop.*demo/);
+});
 const now = Date.now();
 const iso = (ms) => new Date(ms).toISOString();
 
@@ -439,6 +477,39 @@ test("an idle plan with no move and no reason to keep it says what the Advisor l
   assert.equal(adviceText(plan({ ends_at: "2026-12-10T00:00:00Z", advised: { action: "cancel" } })), t("subAdviceEnding", { d: shortDate("2026-12-10T00:00:00Z") }));
   assert.equal(adviceText(plan({ assessment: { verdict: "exhausted_weekly" } })), "This plan is fully used, so the Advisor keeps it.");
   assert.equal(adviceText(plan({ plan_kind: "organization", advised: { action: "cancel" } })), "");
+});
+
+test("Gemini accounts render provider name, desktop label, and Gemini window kinds", () => {
+  const acc = {
+    id: "antigravity:dev@example.invalid",
+    provider: "gemini",
+    email: "dev@example.invalid",
+    alias: null,
+    plan: "pro",
+    org: null,
+    active: true,
+    desktop: true,
+    sources: ["Windows"],
+    windows: [
+      { kind: "session", window_seconds: 18000, used_percent: 22, resets_at: iso(now + 4 * HOUR) },
+      { kind: "weekly", window_seconds: 604800, used_percent: 6, resets_at: iso(now + 6 * 24 * HOUR) },
+      { kind: "gemini_pro", window_seconds: 86400, used_percent: 40, resets_at: iso(now + 12 * HOUR) },
+    ],
+    credits: null,
+    resets: [],
+    error: null,
+    monitor_error: null,
+    stale: false,
+    fetched_at: iso(now - 60000),
+    monitor_connected: false,
+    remote: [],
+    overlap: [],
+  };
+  const tip = accountTip(acc, { now });
+  assert.match(tip, /Gemini · pro/);
+  assert.match(tip, /Session \(5h\): 22% used/);
+  assert.match(tip, /Weekly: 6% used/);
+  assert.match(tip, /Daily · Pro: 40% used/);
 });
 
 console.log(`${passed} account tooltip and sparkline checks passed`);

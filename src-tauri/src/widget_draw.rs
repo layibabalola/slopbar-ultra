@@ -49,7 +49,7 @@ pub struct Renderer {
     text: IDWriteTextFormat,
     unknown: IDWriteTextFormat,
     round: ID2D1StrokeStyle,
-    marks: [ID2D1PathGeometry; 2],
+    marks: [ID2D1PathGeometry; 3],
 }
 
 /// A drawn picture: a DIB selected into a memory DC, ready for `UpdateLayeredWindow`.
@@ -173,7 +173,11 @@ impl Renderer {
                 },
                 None,
             )?;
-            let marks = [geometry(&d2d, widget::mark_path(Provider::Claude))?, geometry(&d2d, widget::mark_path(Provider::Codex))?];
+            let marks = [
+                geometry(&d2d, widget::mark_path(Provider::Claude))?,
+                geometry(&d2d, widget::mark_path(Provider::Codex))?,
+                geometry(&d2d, widget::mark_path(Provider::Gemini))?,
+            ];
             Ok(Renderer { d2d, target, dwrite, text, unknown, round, marks })
         }
     }
@@ -243,7 +247,11 @@ impl Renderer {
                     }
                     let size = widget::mark_size(*provider);
                     let k = size / widget::MARK_VIEW;
-                    let geom = &self.marks[if *provider == Provider::Claude { 0 } else { 1 }];
+                    let geom = &self.marks[match *provider {
+                        Provider::Claude => 0,
+                        Provider::Codex => 1,
+                        Provider::Gemini => 2,
+                    }];
                     rt.SetTransform(&Matrix3x2 { M11: k, M12: 0.0, M21: 0.0, M22: k, M31: center.0 - size / 2.0, M32: center.1 - size / 2.0 });
                     rt.FillGeometry(geom, &brush(p.text, o)?, None);
                     rt.SetTransform(&Matrix3x2::identity());
@@ -573,6 +581,30 @@ mod tests {
             let inked = |x: i32| (0..s.height).any(|y| px(&s, x, y)[3] > 100);
             assert!((s.width - pad..s.width).all(|x| !inked(x)), "{dpi}");
             assert!((0..s.width).any(inked));
+        }
+    }
+
+    #[test]
+    fn draws_gemini_mark_and_ring_alongside_claude_and_codex() {
+        let r = Renderer::new().unwrap();
+        let view = View {
+            items: vec![
+                Item::Chip { provider: Provider::Claude, percent: Some(30.0), tip: "Claude 30%".into() },
+                Item::Chip { provider: Provider::Codex, percent: Some(60.0), tip: "Codex 60%".into() },
+                Item::Chip { provider: Provider::Gemini, percent: Some(80.0), tip: "Gemini 80%".into() },
+            ],
+            health_problems: 0,
+            label: "SlopBar".into(),
+            details: vec![String::new(); 3],
+            overlap: vec![false; 3],
+        };
+        for theme in [Theme::Dark, Theme::Light] {
+            let p = widget::palette(theme);
+            let (s, l) = r.draw(&view, Look { theme, ..LOOK }, 96, 48).unwrap();
+            assert_eq!(l.items.len(), 3);
+            let c2 = (l.items[2].x + 12.0, l.items[2].y + 12.0);
+            assert!(near(&s, c2.0 + widget::RING_RADIUS, c2.1, 1, p.warn), "{theme:?}: missing Gemini warn arc");
+            assert!(near(&s, c2.0, c2.1, 2, p.text) || theme == Theme::Light, "{theme:?}: missing Gemini mark");
         }
     }
 }

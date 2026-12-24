@@ -57,11 +57,15 @@ async function setup(page, label) {
           return window.reporting ?? 'on';
         }
         if (command === 'get_usage' || command === 'refresh') return data;
+        if (command === 'switch_account') return new Promise(resolve => { window.finishUse = resolve; });
+        if (command === 'peer_sign_ins') return [];
+        if (command === 'bulk_status') return { to_connect: [], lapsed: { remove: [], in_use: [] }, connecting: null, sign_in: [], signin_profiles: 0, other_computers: 0 };
+        if (command === 'list_project_pins') return { pins: [], launcher: null };
         if (command === 'disconnect_monitoring') return { snapshot: data, revoked: true };
         if (command === 'export_diagnostics') { if (window.testExportFail) throw new Error('PRIVATE-export-error'); return 'C:\\test\\SlopBar-Diagnostics.json'; }
-        if (command === 'get_settings') return { providers: { claude: true, codex: true }, language: 'en', aliases: {}, refresh_minutes: 5, launch_at_login: false, auto_update: true,
-          phone: { enabled: false, url: null, token: false, kinds: {} },
-          notifications: { usage: true, resets: true, switches: true }, balancer: { claude: { auto: false, threshold: 90 }, codex: { auto: false, threshold: 90 } } };
+        if (command === 'get_settings') return { providers: { claude: true, codex: true, gemini: true }, language: 'en', aliases: {}, refresh_minutes: 5, launch_at_login: false, auto_update: true,
+          phone: { enabled: false, url: null, include_names: false, token: false, kinds: {} },
+          notifications: { usage: true, resets: true, switches: true }, balancer: { claude: { auto: false, threshold: 90 }, codex: { auto: false, threshold: 90 }, gemini: { auto: false, threshold: 90 } } };
         if (command === 'system_locale') return 'en-US';
         if (command === 'taskbar_theme') return 'dark';
         if (command === 'app_version') return '0.1.0';
@@ -218,7 +222,7 @@ async function setup(page, label) {
       for (let i = 0; i < 25; i++) window.dispatchEvent(new ErrorEvent('error', { message: 'PRIVATE-message', filename: 'https://PRIVATE-url/token', error: new TypeError('PRIVATE-secret'), lineno: 42, colno: 3 }));
     });
     const frontend = await settings.evaluate(() => window.testCalls.filter(c => c.command === 'record_frontend_error'));
-    assert.deepEqual(errors, []);
+    assert.deepEqual(errors, [], 'settings startup and interaction errors');
     assert.equal(frontend.length, 20);
     assert.deepEqual(frontend[0].args, { surface: 'settings', kind: 'type_error', line: 42, column: 3 });
     assert.doesNotMatch(JSON.stringify(frontend), /PRIVATE/);
@@ -298,6 +302,86 @@ async function setup(page, label) {
     assert.match(await settings.locator('[data-key="codex:idle:org"] .window-reset').innerText(), /^Weekly: 0% used · Not started/);
     assert.match(await settings.locator('[data-key="codex:used:org"] .window-reset').innerText(), /^Weekly: 75% used · Resets in 5d/);
     for (const page of [panel, settings]) await page.evaluate(s => window.testEmit('usage-updated', s), data);
+
+    // Use must leave the previous CLI selection visible until readback and show drift on both surfaces.
+    const drift = structuredClone(data);
+    for (const a of drift.accounts.slice(0, 2)) {
+      a.seats = { app: 'Claude Desktop', cli: 'new@example.invalid', desktop: 'old@example.invalid' };
+      a.active = a.id === 'inactive:org';
+      a.desktop = !a.active;
+      a.sources = a.active ? ['Windows'] : [];
+    }
+    for (const page of [settings, panel]) {
+      if (page === panel) await panel.waitForTimeout(1050);
+      const target = page.locator('[data-key="claude:inactive:org"] button.use');
+      await target.click();
+      await page.waitForFunction(() => !!window.finishUse);
+      assert.equal(await target.count(), 1, 'still awaiting confirmation');
+      await page.evaluate(s => window.finishUse({ ...s, switched_to_requested: true, desktop: { status: "switching" } }), drift);
+      const banner = page.locator(page === settings ? '.notice.drift' : '#desktop-drift');
+      await banner.waitFor();
+      assert.equal(await banner.count(), 1);
+      assert.match(await banner.innerText(), /CLI: new@example.invalid · Desktop: old@example.invalid/);
+      assert.equal(await target.count(), 0);
+      if (page === settings) {
+        const notice = settings.locator('#use-notice-claude');
+        assert.match(await notice.innerText(), /Checking Claude Desktop/);
+        await settings.evaluate(() => window.testEmit('desktop-use-status', {provider: 'claude', id: 'inactive:org', message: 'Finish sign-in'}));
+        assert.equal(await notice.innerText(), 'Finish sign-in');
+        const claude = settings.locator('#desktop-claude');
+        const gemini = settings.locator('#desktop-gemini');
+        const guide = settings.locator('#guide-gemini');
+        await settings.locator('[data-page="data"]').click();
+        assert.equal(await claude.inputValue(), 'warn');
+        assert.equal(await gemini.inputValue(), 'warn');
+        for (const p of ['gemini','claude','codex']) assert.equal(await settings.locator('#automatic-' + p).isChecked(), true);
+        const automatic = settings.locator('#automatic-gemini');
+        await automatic.uncheck();
+        await guide.check();
+        await settings.locator('#automatic-codex').uncheck();
+        await claude.selectOption('follow');
+        await gemini.selectOption('separate');
+        assert.equal(await claude.inputValue(), 'follow');
+        assert.equal(await automatic.isDisabled(), true);
+        assert.equal(await guide.isDisabled(), true);
+        assert.equal(await guide.isChecked(), false);
+        assert.equal(await settings.locator('#guide-claude').isDisabled(), false);
+        await settings.locator('#codex-restart').check();
+        const saved = await settings.evaluate(() => window.testCalls.filter(c => c.command === 'save_settings').at(-1).args.settings);
+        assert.equal(saved.claude_desktop.mode, 'follow');
+        assert.equal(saved.gemini_desktop.mode, 'separate');
+        assert.equal(saved.gemini_desktop.guide_after_use, true);
+        assert.equal(saved.codex_restart_reminder, true);
+        assert.equal(saved.codex_switch_after_use, false);
+        assert.equal(saved.gemini_desktop.switch_after_use, false);
+        assert.equal(await settings.locator('#automatic-claude').isChecked(), true);
+        assert.equal(await settings.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+        await gemini.selectOption('warn');
+        assert.equal(await guide.isChecked(), true, 'guidance preference preserved');
+        assert.equal(await automatic.isChecked(), false);
+        await automatic.check();
+        await gemini.selectOption('separate');
+        assert.equal(await automatic.isChecked(), false);
+        await settings.locator('[data-page="accounts"]').click();
+        await banner.waitFor();
+      } else {
+        await panel.evaluate(async () => {
+          const settings = await window.__TAURI__.core.invoke('get_settings');
+          window.testEmit('settings-changed', { ...settings, claude_desktop: { mode: 'follow' }, gemini_desktop: { mode: 'separate' } });
+        });
+      }
+      const mixed = structuredClone(drift);
+      mixed.accounts.push({ ...mixed.accounts[0], id: 'gemini-id', provider: 'gemini',
+        seats: { app: 'Antigravity', cli: 'cli@example.invalid', desktop: 'app@example.invalid' } });
+      await page.evaluate(s => window.testEmit('usage-updated', s), mixed);
+      const warning = page.locator(page === settings ? '.notice.drift' : '#desktop-drift [data-provider="claude"]');
+      const neutral = page.locator(page === settings ? '.notice.separate' : '#desktop-drift .separate');
+      assert.match(await warning.innerText(), /Claude Desktop · Desktop app differs/);
+      assert.match(await neutral.innerText(), /CLI: cli@example.invalid · Desktop: app@example.invalid/);
+      assert.doesNotMatch(await neutral.innerText(), /Desktop app differs/);
+      await page.evaluate(s => window.testEmit('usage-updated', s), data);
+      await banner.waitFor({ state: 'hidden' });
+    }
 
     // Every supported language supplies the monitoring controls and error strings.
     const translations = await panel.evaluate(async () => {

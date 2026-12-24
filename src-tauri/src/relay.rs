@@ -50,10 +50,18 @@ const CLAUDE_CODE: Cli = Cli {
 /// Codex's CLI (its app server's `account/login/start`).
 const CODEX_CLI: Cli = Cli { hosts: &["auth.openai.com"], paths: &["/oauth/authorize"], client: "app_EMoamEEZ73f0CkXaXp7hrann" };
 
+/// Gemini CLI (`@google/gemini-cli` Google OAuth2).
+const GEMINI_CLI: Cli = Cli {
+    hosts: &["accounts.google.com"],
+    paths: &["/o/oauth2/v2/auth", "/o/oauth2/auth"],
+    client: "681255809395-oo8ft2oprdrnp9e3aqf6av3hmdib135j.apps.googleusercontent.com",
+};
+
 fn cli(provider: Provider) -> &'static Cli {
     match provider {
         Provider::Claude => &CLAUDE_CODE,
         Provider::Codex => &CODEX_CLI,
+        Provider::Gemini => &GEMINI_CLI,
     }
 }
 
@@ -84,10 +92,11 @@ pub fn check_page(url: &str, provider: Provider, email: Option<&str>) -> Result<
     if !cli.hosts.contains(&host.as_str()) || !cli.paths.contains(&url.path()) {
         return Err(BAD);
     }
-    let (mut redirect, mut code, mut challenge, mut method, mut state, mut client, mut hint) = (None, None, None, None, None, None, None);
+    let (mut redirect, mut code, mut challenge, mut method, mut state, mut client, mut hint, mut prompt) = (None, None, None, None, None, None, None, None);
     for (key, value) in url.query_pairs() {
         let slot = match key.as_ref() {
-            "prompt" | "request" | "request_uri" | "response_mode" => return Err(BAD),
+            "request" | "request_uri" | "response_mode" => return Err(BAD),
+            "prompt" => &mut prompt,
             "redirect_uri" => &mut redirect,
             "response_type" => &mut code,
             "code_challenge" => &mut challenge,
@@ -101,8 +110,19 @@ pub fn check_page(url: &str, provider: Provider, email: Option<&str>) -> Result<
             return Err(BAD);
         }
     }
+    // Never allow `prompt=none` (which skips consent), nor any `prompt` on Claude/Codex.
+    // Google OAuth2 requires `prompt=consent` (or `select_account`) to issue a refresh token.
+    if let Some(p) = prompt.as_deref() {
+        let ok_gemini = provider == Provider::Gemini
+            && matches!(p, "consent" | "select_account" | "consent select_account" | "select_account consent");
+        if !ok_gemini {
+            return Err(BAD);
+        }
+    }
     let filled = |v: &Option<String>| v.as_deref().is_some_and(|s| !s.is_empty());
-    if code.as_deref() != Some("code") || method.as_deref() != Some("S256") || !filled(&challenge) || !filled(&state) || client.as_deref() != Some(cli.client) {
+    let expected_client = client.as_deref() == Some(cli.client)
+        || (provider == Provider::Gemini && client.as_deref() == Some(crate::cli::gemini_oauth_client().0.as_str()));
+    if code.as_deref() != Some("code") || method.as_deref() != Some("S256") || !filled(&challenge) || !filled(&state) || !expected_client {
         return Err(BAD);
     }
     let same = |a: &str, b: &str| a.trim().eq_ignore_ascii_case(b.trim());
@@ -411,12 +431,17 @@ impl Skipped {
 pub struct OwnReadings {
     pub claude: bool,
     pub codex: bool,
+    pub gemini: bool,
     pub rotate: Vec<String>,
 }
 
 impl OwnReadings {
     pub fn uses(&self, provider: Provider, id: &str) -> bool {
-        let auto = match provider { Provider::Claude => self.claude, Provider::Codex => self.codex };
+        let auto = match provider {
+            Provider::Claude => self.claude,
+            Provider::Codex => self.codex,
+            Provider::Gemini => self.gemini,
+        };
         auto || self.rotate.iter().any(|k| *k == format!("{}:{id}", provider.key()))
     }
 }
@@ -470,10 +495,21 @@ pub fn keep(step: &crate::bulk::Step, offer: &Offer, known: &[(Provider, String,
         (None, None) => true,
         _ => false,
     };
-    if !known.iter().any(|(p, i, e)| *p == provider && i == id && same(e)) {
+    let known_match = known.iter().any(|(p, i, e)| {
+        *p == provider
+            && same(e)
+            && (i == id
+                || (provider == Provider::Gemini
+                    && step.email.is_some()
+                    && (i.starts_with("antigravity:") || id.starts_with("antigravity:"))))
+    });
+    if !known_match {
         return Keep::Unknown;
     }
-    if step.kind == crate::bulk::Kind::Connect && shares_with_it && reads_here(provider, id) && !offer.own.uses(provider, id) {
+    // Gemini monitoring tokens do not expire every 30 days like Claude's and authenticate in fast
+    // simultaneous waves across the fleet, so keep every fleet machine's Gemini Connect step
+    // instead of skipping peers as covered by shared readings.
+    if step.kind == crate::bulk::Kind::Connect && provider != Provider::Gemini && shares_with_it && reads_here(provider, id) && !offer.own.uses(provider, id) {
         return Keep::Covered;
     }
     Keep::Yes
@@ -742,8 +778,14 @@ pub fn why(code: &str) -> &'static str {
 /// or port. Ends when dropped (and with this app: it is in the app's kill-on-close job).
 pub struct Tunnel {
     child: std::process::Child,
+    port: u16,
     #[cfg(windows)]
     _tree: crate::login::ProcessTree,
+}
+
+fn tunnel_ports() -> &'static std::sync::Mutex<std::collections::HashSet<u16>> {
+    static PORTS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<u16>>> = std::sync::OnceLock::new();
+    PORTS.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
 }
 
 /// How long the tunnel may take to connect and carry a request through.
@@ -763,9 +805,24 @@ impl Tunnel {
             return Err("tunnel_failed");
         }
         let port = page.port;
-        if !port_free(port) {
-            return Err("relay_port_unusable");
+        // Reserve this local loopback port across concurrent wave tunnels so two threads never race
+        // between `port_free(port)` and `ssh.exe` binding the same local port.
+        {
+            let mut ports = tunnel_ports().lock().unwrap_or_else(|e| e.into_inner());
+            if ports.contains(&port) || !port_free(port) {
+                return Err("relay_port_unusable");
+            }
+            ports.insert(port);
         }
+        struct PortGuard(u16, bool);
+        impl Drop for PortGuard {
+            fn drop(&mut self) {
+                if self.1 {
+                    tunnel_ports().lock().unwrap_or_else(|e| e.into_inner()).remove(&self.0);
+                }
+            }
+        }
+        let mut guard = PortGuard(port, true);
         let ipv6 = page.localhost && ipv6_loopback();
         let mut command = std::process::Command::new(ssh);
         command.args(["-N", "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", "ConnectTimeout=15",
@@ -781,7 +838,8 @@ impl Tunnel {
         let (child, tree) = crate::login::ProcessTree::spawn(&mut command, false).map_err(|_| "tunnel_failed")?;
         #[cfg(not(windows))]
         let child = command.spawn().map_err(|_| "tunnel_failed")?;
-        let mut tunnel = Tunnel { child, #[cfg(windows)] _tree: tree };
+        guard.1 = false;
+        let mut tunnel = Tunnel { child, port, #[cfg(windows)] _tree: tree };
         let started = Instant::now();
         loop {
             if !tunnel.alive() {
@@ -810,6 +868,7 @@ impl Drop for Tunnel {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        tunnel_ports().lock().unwrap_or_else(|e| e.into_inner()).remove(&self.port);
     }
 }
 
@@ -1058,7 +1117,9 @@ fn drive_timed(desk: &dyn Desk, host: &str, ids: &Ids, step: &crate::bulk::Step,
                             // This computer cannot use the port the CLI there picked, or browsers
                             // refuse it: a new sign-in there picks another (Claude Code), else only
                             // this sign-in is left out.
-                            Err("relay_port_unusable" | "relay_port_refused") if provider == Provider::Claude && tries + 1 < PORT_TRIES => {
+                            Err("relay_port_unusable" | "relay_port_refused")
+                                if matches!(provider, Provider::Claude | Provider::Gemini) && tries + 1 < PORT_TRIES =>
+                            {
                                 tries += 1;
                                 let _ = desk.call(host, &Request::RelayStop { step: id.clone() }, Duration::ZERO);
                                 again = true;

@@ -118,6 +118,7 @@ body.panel #widget, body.dock #details { display: none; }
 /* The spark is all thin rays and the Codex mark a solid shape: balance their weight. */
 .chip .mark.claude { width: 14px; height: 14px; }
 .chip .mark.codex { width: 12px; height: 12px; }
+.chip .mark.gemini { width: 13px; height: 13px; }
 
 /* ------------------------------------------------------------------------------------------ */
 /* Flyout: on the system's acrylic backdrop (see tauri.conf.json), laid out like the shell's   */
@@ -160,10 +161,13 @@ body.panel #accounts { flex: 1 1 auto; min-height: 0; overflow-y: auto; scrollba
 .logo.claude svg { width: 12px; height: 12px; }
 .logo.codex { background: #000; }
 .logo.codex svg { width: 10px; height: 10px; }
+.logo.gemini { background: linear-gradient(135deg, #4285f4, #9b72cb); }
+.logo.gemini svg { width: 11px; height: 11px; }
 .provider-mark { flex: none; display: grid; place-items: center; width: 14px; height: 14px; border-radius: 3px; color: #fff; }
 .provider-mark svg { fill: currentColor; width: 9px; height: 9px; }
 .provider-mark.claude { background: #d97757; }
 .provider-mark.codex { background: #000; }
+.provider-mark.gemini { background: linear-gradient(135deg, #4285f4, #9b72cb); }
 @media (prefers-color-scheme: dark) { .logo.codex, .provider-mark.codex { box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.18); } }
 .plan {
   font-size: 11px; padding: 0 6px; border-radius: 4px;
@@ -228,6 +232,11 @@ body.panel #accounts { flex: 1 1 auto; min-height: 0; overflow-y: auto; scrollba
 .monitor.armed { color: var(--bad); border-color: var(--bad); }
 .unknown-mark { position: absolute; right: -4px; top: -5px; font-size: 11px; font-weight: 700; }
 #panel-notice { padding: 10px 14px; font-size: 12px; line-height: 1.4; color: var(--text); }
+#desktop-drift .separate { color: var(--text); }
+#desktop-drift {
+  flex: none; padding: 8px 14px; color: var(--warn); font-size: 12px; line-height: 1.4;
+  white-space: pre-line; overflow-wrap: anywhere; max-height: 130px; overflow-y: auto;
+}
 #health-badge { color: var(--bad); }
 .roster-waiting { display: block; width: 100%; padding: 8px 14px; border: 0; background: none; text-align: left; font: inherit; font-size: 12px; line-height: 1.4; color: var(--text); cursor: pointer; }
 .roster-waiting:hover { background: var(--subtle-hover); }
@@ -296,6 +305,7 @@ body.panel #accounts { flex: 1 1 auto; min-height: 0; overflow-y: auto; scrollba
 .acct.line .monitor.mark { grid-area: monitor; display: inline-flex; align-items: center; margin: 0 0 0 6px; padding: 1px 3px; border: 0; border-radius: 3px; background: none; color: var(--text-3); cursor: pointer; }
 .acct.line .monitor.mark:hover, .acct.line .monitor.mark:focus-visible { color: var(--text); background: var(--control-hover); }
 .acct.line .monitor.mark:disabled { opacity: 0.5; }
+.acct.line .monitor.mark svg { flex: none; }
 
 /* The one-time offer of the compact layout. */
 #compact-offer { margin: 0 0 10px; padding: 10px 12px; border-radius: 4px; background: var(--card); border: 1px solid var(--card-stroke); }

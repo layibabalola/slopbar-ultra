@@ -21,20 +21,25 @@ use serde_json::{json, Value};
 
 use crate::sources::{self, Source};
 
+mod switch_check;
+pub use switch_check::SwitchCheck;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Provider {
     Claude,
     Codex,
+    Gemini,
 }
 
 impl Provider {
-    pub const ALL: [Provider; 2] = [Provider::Claude, Provider::Codex];
+    pub const ALL: [Provider; 3] = [Provider::Claude, Provider::Codex, Provider::Gemini];
 
     pub fn name(self) -> &'static str {
         match self {
             Provider::Claude => "Claude",
             Provider::Codex => "Codex",
+            Provider::Gemini => "Gemini",
         }
     }
 
@@ -42,6 +47,7 @@ impl Provider {
         match self {
             Provider::Claude => "claude",
             Provider::Codex => "codex",
+            Provider::Gemini => "gemini",
         }
     }
 }
@@ -56,10 +62,54 @@ pub struct Slot {
     pub org: Option<String>,
     /// Claude: `{ credentials: {claudeAiOauth, organizationUuid}, oauth_account }`.
     /// Codex: `{ auth: <auth.json> }`.
+    /// Gemini: `{ kind: "oauth", oauth_creds: <oauth_creds.json>, google_accounts: <google_accounts.json> }`
+    /// or `{ kind: "antigravity", email }` when authenticated via Antigravity's OS keyring.
     pub data: Value,
 }
 
 impl Slot {
+    /// Whether `login` authenticates the same account as `(expected_provider, expected_id,
+    /// expected_email)`. Exact id match for Claude and Codex; for Gemini, also matches when an
+    /// Antigravity-discovered slot (`antigravity:<email>`) is authenticated via Google OAuth
+    /// returning the verified Google `sub` for that same email.
+    pub fn same_account(provider: Provider, expected_id: &str, expected_email: Option<&str>, login: &Slot) -> bool {
+        if login.provider != provider || login.id.starts_with("token:") {
+            return false;
+        }
+        if login.id == expected_id {
+            return true;
+        }
+        if provider == Provider::Gemini && expected_id.starts_with("antigravity:") {
+            if let (Some(exp), Some(got)) = (expected_email, login.email.as_deref()) {
+                return !exp.trim().is_empty() && exp.trim().eq_ignore_ascii_case(got.trim());
+            }
+        }
+        false
+    }
+
+    /// Finds the saved slot matching `(provider, id)`, or for an Antigravity-discovered Gemini
+    /// account (`antigravity:<email>`), the OAuth slot for that same email if it has since signed in.
+    pub fn find_slot<'a>(slots: &'a [Slot], provider: Provider, id: &str, email: Option<&str>) -> Option<&'a Slot> {
+        slots
+            .iter()
+            .find(|s| s.provider == provider && s.id == id)
+            .or_else(|| {
+                (provider == Provider::Gemini && id.starts_with("antigravity:")).then(|| {
+                    let email = email.or_else(|| id.strip_prefix("antigravity:"))?.trim();
+                    slots.iter().find(|s| {
+                        s.provider == Provider::Gemini
+                            && s.email.as_deref().is_some_and(|e| e.trim().eq_ignore_ascii_case(email))
+                    })
+                })?
+            })
+    }
+
+    /// Whether this Gemini slot is backed by Antigravity's OS keyring (polled via `agy usage --json`)
+    /// rather than a Gemini CLI `oauth_creds.json` file.
+    pub fn is_antigravity(&self) -> bool {
+        self.provider == Provider::Gemini && self.data["kind"].as_str() == Some("antigravity")
+    }
+
     /// Access token and, for Codex, the ChatGPT account id used for usage requests.
     pub fn access(&self) -> Option<(String, Option<String>)> {
         match self.provider {
@@ -73,6 +123,10 @@ impl Slot {
                     tokens["access_token"].as_str()?.to_string(),
                     tokens["account_id"].as_str().map(String::from),
                 ))
+            }
+            Provider::Gemini => {
+                let token = self.data["oauth_creds"]["access_token"].as_str()?;
+                (!token.is_empty()).then(|| (token.to_string(), None))
             }
         }
     }
@@ -102,31 +156,35 @@ impl Slot {
                     ..Default::default()
                 }
             }
+            Provider::Gemini => Default::default(),
         }
     }
 
-    /// Whether the saved access token has certainly expired (Claude records its expiry).
+    /// Whether the saved access token has certainly expired (Claude and Gemini record their expiry).
     pub fn expired(&self) -> bool {
         match self.provider {
             Provider::Claude => self.data["credentials"]["claudeAiOauth"]["expiresAt"]
                 .as_i64()
                 .is_some_and(|ms| ms < chrono::Utc::now().timestamp_millis()),
             Provider::Codex => false,
+            Provider::Gemini => self.data["oauth_creds"]["expiry_date"]
+                .as_i64()
+                .is_some_and(|ms| ms < chrono::Utc::now().timestamp_millis()),
         }
     }
 
     /// When this saved sign-in ends: the date the provider set when it was made, which renewing
     /// never moves (Claude ends every sign-in about 30 days after it is made; Claude Code saves the
     /// date as `refreshTokenExpiresAt`, in milliseconds). None when the login does not say (Codex,
-    /// or a login saved by an older Claude Code), or says something no sign-in could mean: a zero,
-    /// seconds instead of milliseconds, or a date years away, which would otherwise mark every
-    /// account's sign-in as ended.
+    /// Gemini, or a login saved by an older Claude Code), or says something no sign-in could mean:
+    /// a zero, seconds instead of milliseconds, or a date years away, which would otherwise mark
+    /// every account's sign-in as ended.
     pub fn ends_at(&self) -> Option<chrono::DateTime<chrono::Utc>> {
         let at = match self.provider {
             Provider::Claude => self.data["credentials"]["claudeAiOauth"]["refreshTokenExpiresAt"]
                 .as_i64()
                 .and_then(chrono::DateTime::from_timestamp_millis)?,
-            Provider::Codex => return None,
+            Provider::Codex | Provider::Gemini => return None,
         };
         let earliest = chrono::DateTime::from_timestamp(1_704_067_200, 0)?; // 2024-01-01
         (at >= earliest && at <= chrono::Utc::now() + chrono::Duration::days(400)).then_some(at)
@@ -249,6 +307,76 @@ pub fn read_login(provider: Provider, source: &Source, known: &[Slot]) -> Option
             let auth = read_json(&source.codex_dir().join("auth.json"))?;
             codex_slot(auth)
         }
+        Provider::Gemini => {
+            if let Some(creds) = read_json(&source.gemini_dir().join("oauth_creds.json")) {
+                let accounts = read_json(&source.gemini_dir().join("google_accounts.json"));
+                return gemini_slot(creds, accounts);
+            }
+            // When Gemini CLI's oauth_creds.json is absent on the default Windows home, discover
+            // the signed-in Antigravity Desktop account even if `agy` CLI is not yet installed
+            // (shared roster readings and background `agy` install can still populate live usage).
+            if source.distro.is_none() && source.gemini_dir.is_none() {
+                if let Some(email) = crate::desktop_apps::read_antigravity_email() {
+                    // Never shadow or overwrite an existing Gemini CLI OAuth slot for the same email.
+                    if !known.iter().any(|s| {
+                        s.provider == Provider::Gemini
+                            && !s.is_antigravity()
+                            && s.email.as_deref().is_some_and(|e| e.eq_ignore_ascii_case(&email))
+                    }) {
+                        return Some(antigravity_slot(&email));
+                    }
+                }
+            }
+            None
+        }
+    }
+}
+
+pub(crate) fn gemini_slot(creds: Value, accounts: Option<Value>) -> Option<Slot> {
+    let token = creds["access_token"].as_str().filter(|s| !s.is_empty());
+    let refresh = creds["refresh_token"].as_str().filter(|s| !s.is_empty());
+    if token.is_none() && refresh.is_none() {
+        return None;
+    }
+    let claims = creds["id_token"].as_str().and_then(jwt_claims).unwrap_or(Value::Null);
+    let email = claims["email"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .or_else(|| accounts.as_ref().and_then(|a| a["active"].as_str()).filter(|s| !s.is_empty()))
+        .map(String::from);
+    let org = claims["hd"].as_str().filter(|s| !s.is_empty()).map(String::from);
+    let id = claims["sub"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .or_else(|| email.as_deref().map(|e| e.to_ascii_lowercase()))
+        .unwrap_or_else(|| format!("token:{}", stable_hash(refresh.or(token).unwrap_or(""))));
+    Some(Slot {
+        id,
+        provider: Provider::Gemini,
+        email,
+        plan: None,
+        org,
+        data: json!({
+            "kind": "oauth",
+            "oauth_creds": creds,
+            "google_accounts": accounts.unwrap_or(Value::Null),
+        }),
+    })
+}
+
+pub(crate) fn antigravity_slot(email: &str) -> Slot {
+    let trimmed = email.trim();
+    Slot {
+        id: format!("antigravity:{}", trimmed.to_ascii_lowercase()),
+        provider: Provider::Gemini,
+        email: Some(trimmed.to_string()),
+        plan: None,
+        org: None,
+        data: json!({
+            "kind": "antigravity",
+            "email": trimmed,
+        }),
     }
 }
 
@@ -310,20 +438,115 @@ fn write_login(slot: &Slot, source: &Source) -> std::io::Result<()> {
     match slot.provider {
         Provider::Claude => {
             let path = source.claude_dir().join(".credentials.json");
-            let mut creds = read_json(&path).unwrap_or_else(|| json!({}));
+            let config = source.claude_json();
+            let object = |path: &Path| -> std::io::Result<Value> {
+                if !path.try_exists()? { return Ok(json!({})); }
+                read_json(path).filter(Value::is_object)
+                    .ok_or_else(|| std::io::Error::other("invalid Claude configuration"))
+            };
+            let mut creds = object(&path)?;
+            let mut cfg = object(&config)?;
             creds["claudeAiOauth"] = slot.data["credentials"]["claudeAiOauth"].clone();
             creds["organizationUuid"] = slot.data["credentials"]["organizationUuid"].clone();
             write_json(&path, &creds)?;
             // The rest of .claude.json is user config and history; only the account block changes.
-            let config = source.claude_json();
-            if let (Some(mut cfg), false) = (read_json(&config), slot.data["oauth_account"].is_null()) {
+            if !slot.data["oauth_account"].is_null() {
                 cfg["oauthAccount"] = slot.data["oauth_account"].clone();
                 write_json(&config, &cfg)?;
             }
             Ok(())
         }
         Provider::Codex => write_json(&source.codex_dir().join("auth.json"), &slot.data["auth"]),
+        Provider::Gemini => {
+            if slot.is_antigravity() {
+                return Err(std::io::Error::other("antigravity_guided_switch"));
+            }
+            let dir = source.gemini_dir();
+            std::fs::create_dir_all(&dir)?;
+            write_json(&dir.join("oauth_creds.json"), &slot.data["oauth_creds"])?;
+            if let Some(email) = &slot.email {
+                let accounts_path = dir.join("google_accounts.json");
+                let mut accounts = read_json(&accounts_path).unwrap_or_else(|| json!({ "old": [] }));
+                if let Some(prev) = accounts["active"].as_str().map(String::from) {
+                    if !prev.eq_ignore_ascii_case(email) {
+                        let old = accounts["old"].as_array_mut();
+                        if let Some(arr) = old {
+                            if !arr.iter().any(|v| v.as_str().is_some_and(|s| s.eq_ignore_ascii_case(&prev))) {
+                                arr.push(Value::String(prev));
+                            }
+                        } else {
+                            accounts["old"] = json!([prev]);
+                        }
+                    }
+                }
+                accounts["active"] = Value::String(email.clone());
+                write_json(&accounts_path, &accounts)?;
+            }
+            Ok(())
+        }
     }
+}
+
+/// Clears the active CLI sign-in for `provider` at `source`, preserving unrelated config and history.
+pub fn clear_login_in(provider: Provider, source: &Source) -> std::io::Result<()> {
+    match provider {
+        Provider::Claude => {
+            let path = source.claude_dir().join(".credentials.json");
+            if path.exists() {
+                let mut creds = read_json(&path).ok_or_else(|| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidData, "unreadable .credentials.json")
+                })?;
+                if let Some(obj) = creds.as_object_mut() {
+                    let changed = obj.remove("claudeAiOauth").is_some() | obj.remove("organizationUuid").is_some();
+                    if changed {
+                        write_json(&path, &creds)?;
+                    }
+                }
+            }
+            let config = source.claude_json();
+            if config.exists() {
+                let mut cfg = read_json(&config).ok_or_else(|| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidData, "unreadable .claude.json")
+                })?;
+                if let Some(obj) = cfg.as_object_mut() {
+                    if obj.remove("oauthAccount").is_some() {
+                        write_json(&config, &cfg)?;
+                    }
+                }
+            }
+            Ok(())
+        }
+        Provider::Codex => {
+            let path = source.codex_dir().join("auth.json");
+            match std::fs::remove_file(&path) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(e),
+            }
+        }
+        Provider::Gemini => {
+            for name in ["oauth_creds.json", "google_accounts.json"] {
+                let path = source.gemini_dir().join(name);
+                match std::fs::remove_file(&path) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Captures the outgoing account's live login back to the vault, then clears the live CLI sign-in
+/// for `provider` across every installed source so the old account is logged out before re-auth.
+pub fn logout(sources: &[Source], provider: Provider) -> Result<(), String> {
+    capture(sources);
+    let _guard = VAULT.lock().unwrap();
+    for source in sources.iter().filter(|s| installed(provider, s)) {
+        clear_login_in(provider, source).map_err(|e| format!("{}: {e}", source.label))?;
+    }
+    Ok(())
 }
 
 /// Whether the provider's CLI has been used at `source` (its config dir exists).
@@ -331,6 +554,7 @@ fn installed(provider: Provider, source: &Source) -> bool {
     match provider {
         Provider::Claude => source.claude_dir().is_dir(),
         Provider::Codex => source.codex_dir().is_dir(),
+        Provider::Gemini => source.gemini_dir().is_dir(),
     }
 }
 
@@ -588,19 +812,35 @@ pub fn capture(sources: &[Source]) -> Active {
 }
 
 /// Signs every source where the provider is installed into the account `id`.
-pub fn switch(sources: &[Source], provider: Provider, id: &str) -> Result<(), String> {
+pub fn switch(sources: &[Source], provider: Provider, id: &str, manual: bool,
+    follow: Option<&crate::desktop_apps::follow::Change>) -> Result<SwitchCheck, String> {
     // Sync live logins first: the account being left may have refreshed its tokens.
-    capture(sources);
+    if follow.is_none() { capture(sources); }
     // Where no source has the CLI's folder: a CLI installed on Windows but not run yet gets one,
     // signed in to this account (never for the Claude desktop app's own copy: the app makes its
     // folder). Looked for before the vault is locked: it can wait on an offline network folder.
-    let unused_cli = sources.iter().all(|s| !installed(provider, s))
+    let unused_cli = follow.is_none() && sources.iter().all(|s| !installed(provider, s))
         && crate::cli::find(provider).is_some_and(|f| f.kind != crate::cli::Kind::DesktopApp);
     let _guard = VAULT.lock().unwrap();
-    let mut target = load_slots()
-        .into_iter()
+    let slots = load_slots();
+    let mut target = slots.iter()
         .find(|s| s.provider == provider && s.id == id)
+        .cloned()
         .ok_or("account not found")?;
+    if target.is_antigravity() {
+        return Err("antigravity_guided_switch".into());
+    }
+    if let Some(change) = follow {
+        use crate::desktop_apps::follow;
+        let [source] = sources else { return Err("switch_superseded".into()) };
+        if source.distro.is_some() || !follow::usable(&target, &change.identity)
+            || follow::read(provider).as_ref() != Some(&change.identity) {
+            return Err("switch_superseded".into());
+        }
+        let live = read_login(provider, source, &slots)
+            .filter(|s| s.id == change.previous).ok_or("switch_superseded")?;
+        save_slot(&live).map_err(|_| "storage")?;
+    }
     // A project profile holding this account hands its (possibly newer) login over first, so
     // the account is never signed in at two places at once (see "Project profiles" below).
     if let (Some(vault), Some(root)) = (vault_dir(), profiles_root()) {
@@ -608,25 +848,25 @@ pub fn switch(sources: &[Source], provider: Provider, id: &str) -> Result<(), St
             target = newer;
         }
     }
-    let mut written = 0;
+    let mut check = SwitchCheck::new(&target, manual);
     for source in sources.iter().filter(|s| installed(provider, s)) {
-        write_login(&target, source).map_err(|e| format!("{}: {e}", source.label))?;
-        written += 1;
+        check.write(&target, source, &slots)?;
     }
-    if written == 0 {
+    if check.is_empty() {
         if let Some(source) = sources.iter().find(|s| s.distro.is_none()).filter(|_| unused_cli) {
             let dir = match provider {
                 Provider::Claude => source.claude_dir(),
                 Provider::Codex => source.codex_dir(),
+                Provider::Gemini => source.gemini_dir(),
             };
-            std::fs::create_dir_all(&dir).and_then(|_| write_login(&target, source)).map_err(|e| format!("{}: {e}", source.label))?;
-            written += 1;
+            std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", source.label))?;
+            check.write(&target, source, &slots)?;
         }
     }
-    if written == 0 {
+    if check.is_empty() {
         return Err("CLI not found".into());
     }
-    Ok(())
+    Ok(check)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -667,6 +907,7 @@ fn profile_source(dir: &Path) -> Source {
         home: dir.to_owned(),
         claude_dir: Some(dir.to_owned()),
         codex_dir: Some(dir.to_owned()),
+        gemini_dir: Some(dir.join(".gemini")),
         distro: None,
         native_home: dir.to_string_lossy().into_owned(),
     }
@@ -688,14 +929,15 @@ pub fn login_at(provider: Provider, dir: &Path) -> Option<String> {
 
 /// The file in a profile that holds its login.
 pub fn profile_login_file(provider: Provider, dir: &Path) -> PathBuf {
-    dir.join(match provider {
-        Provider::Claude => ".credentials.json",
-        Provider::Codex => "auth.json",
-    })
+    match provider {
+        Provider::Claude => dir.join(".credentials.json"),
+        Provider::Codex => dir.join("auth.json"),
+        Provider::Gemini => dir.join(".gemini").join("oauth_creds.json"),
+    }
 }
 
-/// When a login was issued, to tell two copies of one account's login apart: Claude records its
-/// access token's expiry, Codex when it last renewed.
+/// When a login was issued, to tell two copies of one account's login apart: Claude and Gemini
+/// record their access token's expiry, Codex when it last renewed.
 fn issued(slot: &Slot) -> Option<i64> {
     match slot.provider {
         Provider::Claude => slot.data["credentials"]["claudeAiOauth"]["expiresAt"].as_i64(),
@@ -703,6 +945,7 @@ fn issued(slot: &Slot) -> Option<i64> {
             .as_str()
             .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
             .map(|t| t.timestamp_millis()),
+        Provider::Gemini => slot.data["oauth_creds"]["expiry_date"].as_i64(),
     }
 }
 
@@ -710,6 +953,7 @@ fn refresh_token(slot: &Slot) -> Option<&str> {
     match slot.provider {
         Provider::Claude => slot.data["credentials"]["claudeAiOauth"]["refreshToken"].as_str(),
         Provider::Codex => slot.data["auth"]["tokens"]["refresh_token"].as_str(),
+        Provider::Gemini => slot.data["oauth_creds"]["refresh_token"].as_str(),
     }
 }
 
@@ -742,7 +986,7 @@ fn write_profile(slot: &Slot, dir: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
     match slot.provider {
         Provider::Claude => {
-            // `write_login` only replaces the account block of an existing .claude.json.
+            // A project profile should not repeat onboarding.
             let config = dir.join(".claude.json");
             if !config.exists() {
                 write_json(&config, &json!({ "hasCompletedOnboarding": true }))?;
@@ -753,6 +997,14 @@ fn write_profile(slot: &Slot, dir: &Path) -> std::io::Result<()> {
             let config = dir.join("config.toml");
             if !config.exists() {
                 std::fs::write(config, "cli_auth_credentials_store = \"file\"\n")?;
+            }
+        }
+        Provider::Gemini => {
+            let gdir = dir.join(".gemini");
+            std::fs::create_dir_all(&gdir)?;
+            let settings = gdir.join("settings.json");
+            if !settings.exists() {
+                write_json(&settings, &json!({ "security": { "auth": { "selectedType": "oauth-personal" } } }))?;
             }
         }
     }
@@ -908,6 +1160,80 @@ pub struct LoginOptions {
 /// imports the account once the sign-in finishes. The current login is never touched.
 pub fn start_login_observed(provider: Provider, sources: &[Source], diagnostics: Option<crate::diagnostics::Context>, options: LoginOptions) -> Result<LoginJob, String> {
     use crate::diagnostics::LoginStage;
+    // Gemini on Windows uses our in-process loopback OAuth2 + PKCE flow (`gemini_signin`), which
+    // works both locally (in the email's browser profile) and headlessly across fleet computers
+    // over SSH (`Target::Relay`) even when only Antigravity is installed without `gemini` on PATH.
+    if provider == Provider::Gemini {
+        let native_src = sources.iter().find(|s| s.distro.is_none()).cloned().or_else(|| {
+            let home = dirs::home_dir()?;
+            let native_home = home.to_string_lossy().into_owned();
+            Some(Source {
+                label: "Windows".into(),
+                home: home.clone(),
+                claude_dir: Some(home.join(".claude")),
+                codex_dir: Some(home.join(".codex")),
+                gemini_dir: Some(home.join(".gemini")),
+                distro: None,
+                native_home,
+            })
+        });
+        if let Some(native_src) = native_src {
+            if let Some(d) = &diagnostics { d.login(LoginStage::CliDiscovery, true, false, None, 0); }
+            let name = login_dir_name();
+            let dir = native_src.home.join(&name);
+            let made = std::fs::create_dir(&dir);
+            if let Some(d) = &diagnostics { d.login(LoginStage::Directory, made.is_ok(), false, None, 0); }
+            made.map_err(|_| "monitor_storage".to_string())?;
+            let prepared = std::fs::create_dir_all(dir.join(".gemini")).is_ok()
+                && write_json(&dir.join(".gemini").join("settings.json"), &json!({ "security": { "auth": { "selectedType": "oauth-personal" } } })).is_ok()
+                && crate::login::prepare(&dir, provider, crate::login::action(provider, false)).is_ok();
+            if let Some(d) = &diagnostics { d.login(LoginStage::Prepare, prepared, false, None, 0); }
+            if !prepared {
+                let _ = std::fs::remove_dir_all(&dir);
+                return Err("monitor_storage".into());
+            }
+            let target = options.target.clone();
+            let started = crate::gemini_signin::start(&dir, options.email.as_deref(), |url| match &target {
+                Some(t) => crate::signin::open(url, t),
+                None => crate::signin::open_default(url),
+            });
+            match started {
+                Ok(gemini) => {
+                    if let Some(d) = &diagnostics { d.login(LoginStage::ProcessStart, true, false, None, 0); }
+                    let native = format!("{}/{name}", native_src.native_home);
+                    let login = Source {
+                        label: native_src.label.clone(),
+                        home: dir.clone(),
+                        claude_dir: Some(dir.clone()),
+                        codex_dir: Some(dir.clone()),
+                        gemini_dir: Some(dir.join(".gemini")),
+                        distro: None,
+                        native_home: native_src.native_home.clone(),
+                    };
+                    return Ok(LoginJob {
+                        provider,
+                        source: login,
+                        dir,
+                        native,
+                        started: Instant::now(),
+                        child: None,
+                        tree: None,
+                        rpc: None,
+                        gemini: Some(gemini),
+                        again: None,
+                        diagnostics,
+                        finished: false,
+                        opens_in: target,
+                    });
+                }
+                Err(e) => {
+                    if let Some(d) = &diagnostics { d.login(LoginStage::ProcessStart, false, false, None, 0); }
+                    let _ = std::fs::remove_dir_all(&dir);
+                    return Err(e);
+                }
+            }
+        }
+    }
     let source = login_source(provider, sources);
     if let Some(d) = &diagnostics { d.login(LoginStage::CliDiscovery, source.is_some(), source.is_some_and(|s| s.distro.is_some()), None, 0); }
     let source = source.ok_or("CLI not found")?.clone();
@@ -942,6 +1268,17 @@ pub fn start_login_observed(provider: Provider, sources: &[Source], diagnostics:
         return Err("monitor_storage".into());
     }
 
+    if provider == Provider::Gemini {
+        let gdir = dir.join(".gemini");
+        let ok = std::fs::create_dir_all(&gdir).is_ok()
+            && write_json(&gdir.join("settings.json"), &json!({ "security": { "auth": { "selectedType": "oauth-personal" } } })).is_ok();
+        if !ok {
+            if let Some(d) = &diagnostics { d.login(LoginStage::Prepare, false, source.distro.is_some(), None, 0); }
+            let _ = std::fs::remove_dir_all(&dir);
+            return Err("monitor_storage".into());
+        }
+    }
+
     let prepared = crate::login::prepare(&dir, provider, cmd);
     if let Some(d) = &diagnostics { d.login(LoginStage::Prepare, prepared.is_ok(), source.distro.is_some(), None, 0); }
     if prepared.is_err() {
@@ -954,6 +1291,7 @@ pub fn start_login_observed(provider: Provider, sources: &[Source], diagnostics:
         home: dir.clone(),
         claude_dir: Some(dir.clone()),
         codex_dir: Some(dir.clone()),
+        gemini_dir: Some(dir.join(".gemini")),
         distro: source.distro.clone(),
         native_home: source.native_home.clone(),
     };
@@ -962,7 +1300,7 @@ pub fn start_login_observed(provider: Provider, sources: &[Source], diagnostics:
         // falls back to `codex login` and the default browser.
         if let Ok((child, tree, rpc)) = start_codex_app(&source, &dir, &native, target) {
             if let Some(d) = &diagnostics { d.login(LoginStage::ProcessStart, true, false, None, 0); }
-            return Ok(LoginJob { provider, source: login, dir, native, started: Instant::now(), child, tree: Some(tree), rpc: Some(rpc), again: None, diagnostics, finished: false,
+            return Ok(LoginJob { provider, source: login, dir, native, started: Instant::now(), child: Some(child), tree: Some(tree), rpc: Some(rpc), gemini: None, again: None, diagnostics, finished: false,
                 opens_in: Some(target.clone()) });
         }
         // `codex login` would open this computer's own browser, where nobody completes it.
@@ -1000,7 +1338,7 @@ pub fn start_login_observed(provider: Provider, sources: &[Source], diagnostics:
     let opens_in = start.env.as_ref().and(target);
     // Only a page handed to SlopBar (`BROWSER`) can be refused and the CLI started again.
     let again = start.env.is_some().then_some(start);
-    Ok(LoginJob { provider, source: login, dir, native, started: Instant::now(), child, tree: Some(tree), rpc: None, again, diagnostics, finished: false, opens_in })
+    Ok(LoginJob { provider, source: login, dir, native, started: Instant::now(), child: Some(child), tree: Some(tree), rpc: None, gemini: None, again, diagnostics, finished: false, opens_in })
 }
 
 /// A new sign-in folder's name, `.slopbar-login-<process>-<millis>-<n>`: startup cleanup knows it
@@ -1079,10 +1417,12 @@ pub struct LoginJob {
     /// A Codex sign-in through the app server (see `codex_signin`): it says when the user is done
     /// instead of exiting.
     rpc: Option<crate::codex_signin::Started>,
+    /// A Gemini sign-in through our loopback OAuth2 + PKCE listener (see `gemini_signin`).
+    gemini: Option<crate::gemini_signin::Started>,
     /// How to start the CLI again when its page named a port browsers refuse (see `CliStart`).
     again: Option<CliStart>,
     native: String,
-    child: std::process::Child,
+    child: Option<std::process::Child>,
     provider: Provider,
     source: Source,
     dir: PathBuf,
@@ -1139,18 +1479,28 @@ impl LoginJob {
                 self.record_login(LoginStage::Credentials, slot.is_some(), None);
                 break slot.ok_or(FAILED);
             }
+            if let Some(gemini) = &self.gemini {
+                match gemini.done.try_recv() {
+                    Ok(true) => self.record_login(LoginStage::ProcessExit, true, None),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => continue,
+                    _ => { self.record_login(LoginStage::ProcessExit, false, None); break Err(FAILED); }
+                }
+                let slot = read_login(self.provider, &self.source, &[]);
+                self.record_login(LoginStage::Credentials, slot.is_some(), None);
+                break slot.ok_or(FAILED);
+            }
             // Its page named a callback port browsers refuse, so it was not opened: the CLI starts
             // again and listens on another port. (One that finished meanwhile is read as usual.)
-            if self.page_refused() && !matches!(self.child.try_wait(), Ok(Some(status)) if status.success()) {
+            if self.page_refused() && !matches!(self.child.as_mut().and_then(|c| c.try_wait().ok()), Some(Some(status)) if status.success()) {
                 match self.start_again() {
                     Ok(()) => continue,
                     Err(e) => break Err(e),
                 }
             }
             // Wait for successful CLI exit, not the first partially written credential file.
-            match self.child.try_wait() {
-                Ok(Some(status)) => { self.record_login(LoginStage::ProcessExit, status.success(), status.code()); if !status.success() { break Err(FAILED); } },
-                Ok(None) => continue,
+            match self.child.as_mut().map(|c| c.try_wait()) {
+                Some(Ok(Some(status))) => { self.record_login(LoginStage::ProcessExit, status.success(), status.code()); if !status.success() { break Err(FAILED); } },
+                Some(Ok(None)) => continue,
                 _ => { self.record_login(LoginStage::ProcessExit, false, None); break Err(FAILED); },
             }
             let slot = read_login(self.provider, &self.source, &[]);
@@ -1166,10 +1516,13 @@ impl LoginJob {
             break Ok(slot);
         };
         // Close the process tree before reading/removing any remaining login state.
+        drop(self.gemini.take());
         drop(self.rpc.take());
         drop(self.tree.take());
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
         // Credentials may reach the vault, main CLI, or monitor only after a
         // durable handoff marker prevents later cleanup from logging them out.
         let result = result.and_then(|slot| {
@@ -1199,8 +1552,10 @@ impl LoginJob {
     fn start_again(&mut self) -> Result<(), &'static str> {
         // The old CLI goes first, and everything it started: its port with it.
         drop(self.tree.take());
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
         let Some(start) = self.again.as_mut() else { return Err("monitor_login_failed") };
         if start.again + 1 >= REFUSED_TRIES {
             return Err("signin_port_refused");
@@ -1219,12 +1574,12 @@ impl LoginJob {
         }
         let old = std::mem::replace(&mut self.dir, dir.clone());
         self.native = format!("{}/{name}", start.source.native_home);
-        self.source = Source { home: dir.clone(), claude_dir: Some(dir.clone()), codex_dir: Some(dir), ..self.source.clone() };
+        self.source = Source { home: dir.clone(), claude_dir: Some(dir.clone()), codex_dir: Some(dir.clone()), gemini_dir: Some(dir.join(".gemini")), ..self.source.clone() };
         remove_when_free(old);
         let started = start.spawn(&self.dir, &self.native);
         let ok = started.is_ok();
         if let Ok((child, tree)) = started {
-            self.child = child;
+            self.child = Some(child);
             self.tree = Some(tree);
         }
         self.record_login(crate::diagnostics::LoginStage::ProcessStart, ok, None);
@@ -1252,10 +1607,13 @@ fn remove_when_free(dir: PathBuf) {
 impl Drop for LoginJob {
     fn drop(&mut self) {
         if !self.finished { self.record_login(crate::diagnostics::LoginStage::Cancelled, false, None); }
+        drop(self.gemini.take());
         drop(self.rpc.take());
         drop(self.tree.take());
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
         if self.finished {
             return;
         }
@@ -1348,7 +1706,7 @@ mod login_source_tests {
     use super::*;
 
     fn source(label: &str) -> Source {
-        Source { label: label.into(), home: PathBuf::from(label), claude_dir: None, codex_dir: None, distro: None, native_home: label.into() }
+        Source { label: label.into(), home: PathBuf::from(label), claude_dir: None, codex_dir: None, gemini_dir: None, distro: None, native_home: label.into() }
     }
 
     /// A CLI on PATH (or in WSL) is where sign-ins ran before the installers' folders and the
@@ -1414,18 +1772,21 @@ mod login_source_tests {
         const T: &str = "accounts::login_source_tests::a_started_sign_in_says_where_its_page_really_opens (src-tauri/src/accounts.rs)";
         let code = tokens(include_str!("accounts.rs"));
         let start = function(&code, "accounts.rs", "pub fn start_login_observed(", T);
-        assert_eq!(count(start, "LoginJob {"), 2, "two ways a sign-in starts: Codex's app server, and the CLI itself\n{start}");
-        assert_eq!(count(start, "opens_in"), 3, "each says where its page opens, once\n{start}");
+        assert_eq!(count(start, "LoginJob {"), 3, "three ways a sign-in starts: Gemini in-process loopback OAuth, Codex's app server, and the CLI itself\n{start}");
+        assert_eq!(count(start, "opens_in"), 4, "each says where its page opens, once\n{start}");
         for (needle, why) in [
+            ("let started = crate::gemini_signin::start(&dir, options.email.as_deref(), |url| match &target {", "Gemini opens its page directly via SlopBar"),
+            ("return Ok(LoginJob { provider, source: login, dir, native, started: Instant::now(), child: None, tree: None, rpc: None, gemini: Some(gemini), again: None, diagnostics, finished: false, opens_in: target });",
+                "Gemini in-process OAuth hands its page to SlopBar, which opens it in the target"),
             ("let target = options.target.filter(|_| source.distro.is_none());", "a CLI in WSL is given no target"),
             ("if let Ok((child, tree, rpc)) = start_codex_app(&source, &dir, &native, target) {", "the app server's page opens in the target it says"),
-            ("return Ok(LoginJob { provider, source: login, dir, native, started: Instant::now(), child, tree: Some(tree), rpc: Some(rpc), again: None, diagnostics, finished: false, opens_in: Some(target.clone()) });",
+            ("return Ok(LoginJob { provider, source: login, dir, native, started: Instant::now(), child: Some(child), tree: Some(tree), rpc: Some(rpc), gemini: None, again: None, diagnostics, finished: false, opens_in: Some(target.clone()) });",
                 "Codex's app server hands its page to SlopBar, which opens it in the target"),
             ("if let (Provider::Claude, Some(target)) = (provider, &target) { if let Some(env) = crate::signin::claude_browser_env(target) { start.env = Some(env);",
                 "only Claude Code is given `BROWSER`: `codex login` ignores it, so its page opens in the default browser"),
             ("let opens_in = start.env.as_ref().and(target); let again = start.env.is_some().then_some(start);",
                 "the CLI itself opens its page in the target only through `BROWSER`"),
-            ("Ok(LoginJob { provider, source: login, dir, native, started: Instant::now(), child, tree: Some(tree), rpc: None, again, diagnostics, finished: false, opens_in })",
+            ("Ok(LoginJob { provider, source: login, dir, native, started: Instant::now(), child: Some(child), tree: Some(tree), rpc: None, gemini: None, again, diagnostics, finished: false, opens_in })",
                 "the CLI's start says so"),
         ] {
             assert!(has(start, needle), "{why}: {needle}\n{start}");
@@ -1826,5 +2187,81 @@ mod profile_tests {
         save_slot_in(&vault.0, &claude("SYNTH-REFRESH-LATEST", 3_000)).unwrap();
         assert_eq!(files(&vault.0).len(), 1);
         assert_eq!(stored(&vault.0, &claude("x", 0)).as_deref(), Some("SYNTH-REFRESH-LATEST"));
+    }
+
+    #[test]
+    fn gemini_oauth_slot_round_trips_and_writes_login_and_profile() {
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(r#"{"sub":"synth-google-sub","email":"dev@example.invalid","hd":"example.invalid"}"#);
+        let id_token = format!("eyJhbGciOiJSUzI1NiJ9.{payload}.sig");
+        let creds = json!({
+            "access_token": "synth-gemini-access",
+            "refresh_token": "synth-gemini-refresh",
+            "id_token": id_token,
+            "expiry_date": chrono::Utc::now().timestamp_millis() + 3_600_000,
+        });
+        let slot = gemini_slot(creds.clone(), Some(json!({ "active": "fallback@example.invalid" }))).unwrap();
+        assert_eq!(slot.provider, Provider::Gemini);
+        assert_eq!(slot.id, "synth-google-sub");
+        assert_eq!(slot.email.as_deref(), Some("dev@example.invalid"));
+        assert_eq!(slot.org.as_deref(), Some("example.invalid"));
+        assert!(!slot.is_antigravity());
+        assert!(!slot.expired());
+        assert_eq!(slot.access(), Some(("synth-gemini-access".into(), None)));
+        assert_eq!(refresh_token(&slot), Some("synth-gemini-refresh"));
+
+        let dir = TempDir::new();
+        write_profile(&slot, &dir.0).unwrap();
+        assert!(profile_login_file(Provider::Gemini, &dir.0).is_file());
+        assert!(dir.0.join(".gemini").join("settings.json").is_file());
+        let accounts_json = read_json(&dir.0.join(".gemini").join("google_accounts.json")).unwrap();
+        assert_eq!(accounts_json["active"], "dev@example.invalid");
+        let read_back = read_login(Provider::Gemini, &profile_source(&dir.0), &[]).unwrap();
+        assert_eq!(read_back.id, "synth-google-sub");
+        assert_eq!(read_back.email.as_deref(), Some("dev@example.invalid"));
+
+        let agy = antigravity_slot("agy-user@example.invalid");
+        assert!(agy.is_antigravity());
+        assert_eq!(agy.id, "antigravity:agy-user@example.invalid");
+        assert!(write_login(&agy, &profile_source(&dir.0)).is_err());
+    }
+
+    #[test]
+    fn clear_login_in_removes_only_account_fields() {
+        let dir = TempDir::new();
+        let claude_dir = dir.0.join(".claude");
+        let codex_dir = dir.0.join(".codex");
+        std::fs::create_dir_all(&claude_dir).unwrap();
+        std::fs::create_dir_all(&codex_dir).unwrap();
+        std::fs::write(
+            claude_dir.join(".credentials.json"),
+            r#"{"claudeAiOauth":{"accessToken":"t"},"organizationUuid":"org-1","keepMe":42}"#,
+        ).unwrap();
+        std::fs::write(
+            dir.0.join(".claude.json"),
+            r#"{"oauthAccount":{"accountUuid":"u1"},"theme":"dark"}"#,
+        ).unwrap();
+        std::fs::write(codex_dir.join("auth.json"), r#"{"tokens":{}}"#).unwrap();
+
+        let source = Source {
+            label: "Windows".into(),
+            home: dir.0.clone(),
+            claude_dir: None,
+            codex_dir: None,
+            gemini_dir: None,
+            distro: None,
+            native_home: String::new(),
+        };
+        clear_login_in(Provider::Claude, &source).unwrap();
+        clear_login_in(Provider::Codex, &source).unwrap();
+
+        let creds: Value = serde_json::from_str(&std::fs::read_to_string(claude_dir.join(".credentials.json")).unwrap()).unwrap();
+        assert!(creds.get("claudeAiOauth").is_none());
+        assert!(creds.get("organizationUuid").is_none());
+        assert_eq!(creds["keepMe"], 42);
+        let cfg: Value = serde_json::from_str(&std::fs::read_to_string(dir.0.join(".claude.json")).unwrap()).unwrap();
+        assert!(cfg.get("oauthAccount").is_none());
+        assert_eq!(cfg["theme"], "dark");
+        assert!(!codex_dir.join("auth.json").exists());
     }
 }

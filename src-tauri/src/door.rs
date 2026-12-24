@@ -832,7 +832,8 @@ mod vet_tests {
     fn requests_are_strict() {
         let parse = |s: &str| serde_json::from_str::<Request>(s);
         assert!(matches!(parse(r#"{"op":"switch_account","provider":"claude","id":"x"}"#), Ok(Request::SwitchAccount { .. })));
-        assert!(parse(r#"{"op":"switch_account","provider":"gemini","id":"x"}"#).is_err());
+        assert!(parse(r#"{"op":"switch_account","provider":"bogus","id":"x"}"#).is_err());
+        assert!(matches!(parse(r#"{"op":"switch_account","provider":"gemini","id":"x"}"#), Ok(Request::SwitchAccount { .. })));
         assert!(parse(r#"{"op":"remove_account","provider":"claude","id":"x","force":true}"#).is_err());
         assert!(parse(r#"{"op":"read_vault"}"#).is_err());
         assert!(matches!(parse(r#"{"op":"restore_backup","path":"C:\\b.slopbar-backup","passphrase":"correct horse"}"#), Ok(Request::RestoreBackup { dry_run: true, .. })), "restoring previews by default");

@@ -20,17 +20,25 @@ pub fn action(provider: Provider, logout: bool) -> &'static str {
         (Provider::Claude, true) => "claude --setting-sources user auth logout",
         (Provider::Codex, false) => "codex login",
         (Provider::Codex, true) => "codex logout",
+        // Gemini CLI authenticates interactively on startup in the isolated GEMINI_CLI_HOME.
+        (Provider::Gemini, false) => "gemini",
+        (Provider::Gemini, true) => "gemini --version",
     }
 }
 
 pub fn blocked_environment(name: &str) -> bool {
     let name = name.to_ascii_uppercase();
-    ["CLAUDE_", "ANTHROPIC_", "CODEX_", "OPENAI_"]
+    ["CLAUDE_", "ANTHROPIC_", "CODEX_", "OPENAI_", "GEMINI_", "AGY_"]
         .iter()
         .any(|p| name.starts_with(p))
         || matches!(
             name.as_str(),
-            "CLAUDECODE" | "USE_LOCAL_OAUTH" | "USE_STAGING_OAUTH"
+            "CLAUDECODE"
+                | "USE_LOCAL_OAUTH"
+                | "USE_STAGING_OAUTH"
+                | "GOOGLE_CLOUD_PROJECT"
+                | "GOOGLE_APPLICATION_CREDENTIALS"
+                | "GOOGLE_API_KEY"
         )
 }
 
@@ -74,6 +82,7 @@ pub fn shell_script(provider: Provider, native: &str, action: &str, visible: boo
             format!("CLAUDE_CONFIG_DIR='{native}' CLAUDE_SECURESTORAGE_CONFIG_DIR='{native}'")
         }
         Provider::Codex => format!("CODEX_HOME='{native}'"),
+        Provider::Gemini => format!("GEMINI_CLI_HOME='{native}' GEMINI_FORCE_ENCRYPTED_FILE_STORAGE=false"),
     };
     let pause = if visible {
         "if [ \"$slopbar_login_status\" -ne 0 ]; then read -r -p 'Sign-in failed. Press Enter to close.'; fi; "
@@ -166,6 +175,10 @@ pub fn command_with(
                 Provider::Codex => {
                     c.env("CODEX_HOME", dir);
                 }
+                Provider::Gemini => {
+                    c.env("GEMINI_CLI_HOME", dir)
+                        .env("GEMINI_FORCE_ENCRYPTED_FILE_STORAGE", "false");
+                }
             }
             c.current_dir(dir);
             c
@@ -216,10 +229,11 @@ pub fn not_handed_off(dir: &Path) -> bool {
 /// never make startup cleanup revoke the same login now held by a CLI or monitor.
 pub fn handoff(dir: &Path, provider: Provider) -> std::io::Result<()> {
     write_owner(dir, provider, true)?;
-    let file = dir.join(match provider {
-        Provider::Claude => ".credentials.json",
-        Provider::Codex => "auth.json",
-    });
+    let file = match provider {
+        Provider::Claude => dir.join(".credentials.json"),
+        Provider::Codex => dir.join("auth.json"),
+        Provider::Gemini => dir.join(".gemini").join("oauth_creds.json"),
+    };
     // Deletion is best effort: the durable imported marker is the revocation guard.
     for _ in 0..3 {
         match std::fs::remove_file(&file) {
@@ -234,6 +248,10 @@ pub fn handoff(dir: &Path, provider: Provider) -> std::io::Result<()> {
 /// A hidden logout is needed if the CLI wrote to its isolated OS credential store.
 /// Always use the same sanitized environment and config directory as the login.
 pub fn logout(provider: Provider, source: &Source, dir: &Path, native: &str) {
+    // Gemini loopback OAuth never writes to an OS credential store; removing `dir` cleans up everything.
+    if provider == Provider::Gemini {
+        return;
+    }
     let launch = if source.distro.is_none() { crate::cli::launch(provider) } else { Default::default() };
     // Where the CLI is gone, nothing runs (the folder is still removed).
     if source.distro.is_none() && launch.found.is_none() {
@@ -263,6 +281,13 @@ pub fn logout(provider: Provider, source: &Source, dir: &Path, native: &str) {
     }
 }
 
+#[derive(Clone, Copy)]
+enum ChildPolicy {
+    Inherit,
+    AllowBreakaway,
+    NoChildren,
+}
+
 impl ProcessTree {
     pub fn spawn(command: &mut Command, visible: bool) -> std::io::Result<(Child, Self)> {
         Self::spawn_with(command, visible, false)
@@ -272,6 +297,15 @@ impl ProcessTree {
     /// Only SlopBar's own sign-in page launcher asks (see `signin::open`), so the browser window
     /// it opens outlives the sign-in; the CLIs never ask, so they still die with the tree.
     pub fn spawn_with(command: &mut Command, visible: bool, breakaway: bool) -> std::io::Result<(Child, Self)> {
+        Self::spawn_limited(command, visible, if breakaway { ChildPolicy::AllowBreakaway } else { ChildPolicy::Inherit })
+    }
+
+    /// Background quota reads must not be able to start a browser launcher.
+    pub(crate) fn spawn_single(command: &mut Command) -> std::io::Result<(Child, Self)> {
+        Self::spawn_limited(command, false, ChildPolicy::NoChildren)
+    }
+
+    fn spawn_limited(command: &mut Command, visible: bool, policy: ChildPolicy) -> std::io::Result<(Child, Self)> {
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -290,7 +324,7 @@ impl ProcessTree {
         #[cfg(not(windows))]
         let _ = visible;
         let mut child = command.spawn()?;
-        let result = Self::attach_with(&child, breakaway);
+        let result = Self::attach_with(&child, policy);
         #[cfg(windows)]
         let result = result.and_then(|tree| {
             resume(&child)?;
@@ -444,10 +478,11 @@ fn cleanup_with(
                 );
                 // Fail closed for old/exported folders or an unreadable protected
                 // store. Also defend against a pending folder holding a known token.
-                let credential = path.join(match provider {
-                    Provider::Claude => ".credentials.json",
-                    Provider::Codex => "auth.json",
-                });
+                let credential = match provider {
+                    Provider::Claude => path.join(".credentials.json"),
+                    Provider::Codex => path.join("auth.json"),
+                    Provider::Gemini => path.join(".gemini").join("oauth_creds.json"),
+                };
                 let safe = protected.is_some_and(|tokens| {
                     if !credential.exists() {
                         return std::fs::symlink_metadata(&credential)
@@ -467,6 +502,7 @@ fn cleanup_with(
                     let refresh = match provider {
                         Provider::Claude => data["claudeAiOauth"]["refreshToken"].as_str(),
                         Provider::Codex => data["tokens"]["refresh_token"].as_str(),
+                        Provider::Gemini => data["refresh_token"].as_str(),
                     };
                     refresh.is_some_and(|t| !tokens.contains(&(provider, t.to_owned())))
                 });
@@ -489,10 +525,10 @@ unsafe impl Send for ProcessTree {}
 impl ProcessTree {
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn attach(child: &Child) -> std::io::Result<Self> {
-        Self::attach_with(child, false)
+        Self::attach_with(child, ChildPolicy::Inherit)
     }
 
-    fn attach_with(child: &Child, breakaway: bool) -> std::io::Result<Self> {
+    fn attach_with(child: &Child, policy: ChildPolicy) -> std::io::Result<Self> {
         use std::os::windows::io::AsRawHandle;
         use windows_sys::Win32::System::JobObjects::*;
         let tree = Self(unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) });
@@ -500,8 +536,15 @@ impl ProcessTree {
             return Err(std::io::Error::last_os_error());
         }
         let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
-        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-            | if breakaway { JOB_OBJECT_LIMIT_BREAKAWAY_OK } else { 0 };
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        match policy {
+            ChildPolicy::Inherit => {}
+            ChildPolicy::AllowBreakaway => info.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_BREAKAWAY_OK,
+            ChildPolicy::NoChildren => {
+                info.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
+                info.BasicLimitInformation.ActiveProcessLimit = 1;
+            }
+        }
         let ok = unsafe {
             SetInformationJobObject(
                 tree.0,
@@ -537,7 +580,7 @@ impl ProcessTree {
         Ok(Self)
     }
 
-    fn attach_with(child: &Child, _: bool) -> std::io::Result<Self> {
+    fn attach_with(child: &Child, _: ChildPolicy) -> std::io::Result<Self> {
         Self::attach(child)
     }
 }

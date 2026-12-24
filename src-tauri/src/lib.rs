@@ -38,6 +38,7 @@ mod pins;
 mod bulk;
 mod signin;
 mod codex_signin;
+mod gemini_signin;
 pub use signin::launch_from_env as signin_launch;
 mod auto_monitor;
 mod calendar;

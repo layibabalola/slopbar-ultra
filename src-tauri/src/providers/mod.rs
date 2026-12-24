@@ -1,6 +1,7 @@
 pub mod claude;
 pub mod codex;
 pub mod evidence;
+pub mod gemini;
 
 use std::collections::HashMap;
 
@@ -109,6 +110,7 @@ pub async fn fetch_all(
     let enabled = |p: Provider| match p {
         Provider::Claude => settings.providers.claude,
         Provider::Codex => settings.providers.codex,
+        Provider::Gemini => settings.providers.gemini,
     };
     let slots: Vec<&Slot> = slots.iter().filter(|s| enabled(s.provider)).collect();
     let now = Utc::now();
@@ -168,7 +170,10 @@ pub async fn fetch_all(
             acc.credits = entry.credits.clone();
             // Titles cleaned again as shown, for those a reading by an older build kept as they came.
             acc.resets = unexpired(entry.resets.clone(), Utc::now()).into_iter().map(|mut r| {
-                r.title = match slot.provider { Provider::Codex => r.title.as_deref().and_then(codex::title), Provider::Claude => None };
+                r.title = match slot.provider {
+                    Provider::Codex => r.title.as_deref().and_then(codex::title),
+                    Provider::Claude | Provider::Gemini => None,
+                };
                 r
             }).collect();
             acc.resets_withheld = entry.resets_withheld;
@@ -201,7 +206,15 @@ pub async fn fetch_all(
         a.monitor_renewal = monitoring::renewal(state, error, now).kind();
     }
     // A stable order: switching accounts must not reshuffle the list.
-    out.sort_by_key(|a| (a.provider != Provider::Claude, a.email.clone(), a.id.clone()));
+    out.sort_by_key(|a| (
+        match a.provider {
+            Provider::Gemini => 0u8,
+            Provider::Claude => 1,
+            Provider::Codex => 2,
+        },
+        a.email.clone(),
+        a.id.clone(),
+    ));
     out
 }
 
@@ -325,10 +338,25 @@ async fn fetch_one(client: &reqwest::Client, slot: &Slot, monitor: &Monitor, act
 }
 
 async fn fetch_one_with(client: &reqwest::Client, slot: &Slot, monitor: &Monitor, active: bool, ask_resets: bool, usage: &impl Usage) -> Result<Fetched, String> {
-    let result = fetch_session(client, slot, monitor, ask_resets, usage).await;
+    let result = fetch_session(client, slot, monitor, active, ask_resets, usage).await;
     // Only the currently captured CLI login may supply a fallback access token.
     // Read usage once; never renew or revoke that login, and never bypass a 429.
     match result {
+        Err(error) if active && monitor.connected(slot) && slot.is_antigravity() && !error.starts_with("rate_limited") => {
+            // Active Antigravity slots with a matching CLI login can poll live 5h/weekly quotas
+            // even if Google's Code Assist API rejects a consumer account without a GCP project.
+            match observed_usage(usage, monitor, slot, "", None, Origin::ActiveCliFallback, ask_resets).await {
+                Ok(mut live) => {
+                    if error != "http_403" {
+                        live.monitor_error = Some(error);
+                    }
+                    return Ok(live);
+                }
+                Err(error) if error.starts_with("rate_limited") => return Err(error),
+                Err(_) => {}
+            }
+            Err(error)
+        }
         Err(error) if active && monitor.connected(slot) && !slot.expired() && !error.starts_with("rate_limited") => {
             if let Some((token, account)) = slot.access() {
                 match observed_usage(usage, monitor, slot, &token, account.as_deref(), Origin::ActiveCliFallback, ask_resets).await {
@@ -348,8 +376,13 @@ async fn fetch_one_with(client: &reqwest::Client, slot: &Slot, monitor: &Monitor
     }
 }
 
-async fn fetch_session(client: &reqwest::Client, slot: &Slot, monitor: &Monitor, ask_resets: bool, usage: &impl Usage) -> Result<Fetched, String> {
+async fn fetch_session(client: &reqwest::Client, slot: &Slot, monitor: &Monitor, active: bool, ask_resets: bool, usage: &impl Usage) -> Result<Fetched, String> {
     let owned = monitor.connected(slot);
+    // agy has one machine-local login. Never start it for each saved account on refresh.
+    if !owned && slot.is_antigravity() {
+        if !active { return Err("monitor_setup".into()); }
+        return observed_usage(usage, monitor, slot, "", None, Origin::Cli, ask_resets).await;
+    }
     let (token, account) = if owned {
         monitor.token(slot, client, None).await?
     } else {
@@ -392,6 +425,12 @@ async fn fetch_token(client: &reqwest::Client, slot: &Slot, provider: Provider, 
                 monitor_error: None, billing: u.billing, extra_usage: u.extra_usage }),
         Provider::Codex => codex::fetch(client, token, account, observe)
             .await.map(|u| Fetched { windows: u.windows, credits: u.credits, resets: Some(u.resets), resets_withheld: false, resets_refused: false,
+                monitor_error: None, billing: u.billing, extra_usage: None }),
+        Provider::Gemini if slot.is_antigravity() && token.is_empty() => gemini::fetch_antigravity(slot.email.as_deref(), observe)
+            .await.map(|u| Fetched { windows: u.windows, credits: None, resets: Some(vec![]), resets_withheld: false, resets_refused: false,
+                monitor_error: None, billing: u.billing, extra_usage: None }),
+        Provider::Gemini => gemini::fetch(client, token, slot, observe)
+            .await.map(|u| Fetched { windows: u.windows, credits: None, resets: Some(vec![]), resets_withheld: false, resets_refused: false,
                 monitor_error: None, billing: u.billing, extra_usage: None }),
     }
 }
@@ -729,5 +768,63 @@ mod tests {
         assert!(!ask_resets(Provider::Claude, Some(&at(100.0, ago(23 * 60), ago(23 * 60), false, true)), now));
         // A clock set back is no reason to stop.
         assert!(ask_resets(Provider::Claude, Some(&at(10.0, Some(now + chrono::Duration::hours(3)), None, true, false)), now));
+    }
+
+    #[tokio::test]
+    async fn active_antigravity_slot_falls_back_to_agy_when_cloudcode_returns_403() {
+        struct AntigravityFallback(std::sync::Mutex<Vec<String>>);
+        impl Usage for AntigravityFallback {
+            async fn fetch(&self, _: Provider, token: &str, _: Option<&str>, _: bool, _: &evidence::Observer<'_>) -> Result<Fetched, String> {
+                self.0.lock().unwrap().push(token.to_owned());
+                if !token.is_empty() {
+                    return Err("http_403".into());
+                }
+                Ok(Fetched {
+                    windows: observed(22.0).windows,
+                    credits: None,
+                    resets: Some(vec![]),
+                    resets_withheld: false,
+                    resets_refused: false,
+                    monitor_error: None,
+                    billing: None,
+                    extra_usage: None,
+                })
+            }
+        }
+        let dir = TempDir::new();
+        let monitor = Monitor::new(dir.0.join("monitoring"));
+        let expected = Slot {
+            id: "antigravity:fleet@example.invalid".into(),
+            provider: Provider::Gemini,
+            email: Some("fleet@example.invalid".into()),
+            plan: None,
+            org: None,
+            data: serde_json::json!({ "kind": "antigravity", "email": "fleet@example.invalid" }),
+        };
+        let verified = Slot {
+            id: "google-sub-7".into(),
+            provider: Provider::Gemini,
+            email: Some("fleet@example.invalid".into()),
+            plan: None,
+            org: None,
+            data: serde_json::json!({ "oauth_creds": {
+                "access_token": "gm-oauth-access",
+                "refresh_token": "gm-oauth-refresh",
+                "expiry_date": (Utc::now() + chrono::Duration::hours(1)).timestamp_millis(),
+            } }),
+        };
+        let usage = AntigravityFallback(std::sync::Mutex::new(vec![]));
+        let client = crate::net::builder().build().unwrap();
+        let inactive = fetch_one_with(&client, &expected, &monitor, false, false, &usage).await;
+        assert_eq!(inactive.err().as_deref(), Some("monitor_setup"));
+        assert!(usage.0.lock().unwrap().is_empty());
+        monitor.connect(&expected, &verified, &[]).await.unwrap();
+        let inactive = fetch_one_with(&client, &expected, &monitor, false, false, &usage).await;
+        assert_eq!(inactive.err().as_deref(), Some("http_403"));
+        assert_eq!(std::mem::take(&mut *usage.0.lock().unwrap()), ["gm-oauth-access"]);
+        let live = fetch_one_with(&client, &expected, &monitor, true, false, &usage).await.unwrap();
+        assert_eq!(usage.0.lock().unwrap().as_slice(), ["gm-oauth-access", ""]);
+        assert_eq!(live.windows[0].used_percent, 22.0);
+        assert!(live.monitor_error.is_none(), "http_403 on consumer Antigravity without Code Assist project does not poison live agy usage");
     }
 }

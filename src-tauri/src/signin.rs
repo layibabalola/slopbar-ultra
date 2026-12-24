@@ -621,7 +621,7 @@ pub fn allowed_url(url: &str) -> bool {
     }
     let Some(host) = url.host_str() else { return false };
     let host = host.to_ascii_lowercase();
-    ["claude.ai", "claude.com", "anthropic.com", "openai.com", "chatgpt.com"]
+    ["claude.ai", "claude.com", "anthropic.com", "openai.com", "chatgpt.com", "accounts.google.com"]
         .iter()
         .any(|d| host == *d || host.ends_with(&format!(".{d}")))
 }
@@ -690,6 +690,11 @@ pub fn open(url: &str, target: &Target) -> Result<(), String> {
         }
     }
     let (kind, exe) = find_browser().ok_or("signin_browser_missing")?;
+    // Serialize local + relayed browser launches across concurrent wave threads so cold profile
+    // initialization never races two Chrome processes on the same `--user-data-dir`, and stagger
+    // back-to-back tab spawns slightly so Chrome stays responsive.
+    static OPEN_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    let _open_guard = OPEN_LOCK.get_or_init(|| std::sync::Mutex::new(())).lock().unwrap_or_else(|e| e.into_inner());
     let spawn_page = |url: &str, breakaway: bool| {
         let mut c = std::process::Command::new(&exe);
         c.args(browser_args(kind, target, url))
@@ -709,11 +714,14 @@ pub fn open(url: &str, target: &Target) -> Result<(), String> {
         c.spawn().map(|_| ())
     };
     let spawn = |url: &str| spawn_page(url, true).or_else(|_| spawn_page(url, false)).map_err(|_| "signin_browser_missing".to_string());
+    let mut profile_already_open = false;
+    let mut waited_for_browser = false;
     if let Target::Profile(dir) = target {
         // A labelled profile's browser starts on the page naming the account; the sign-in page
         // then opens as the next tab, in front, once the browser is up to take it.
         let label = dir.join(LABEL_PAGE);
-        if label.is_file() && !browser_open(dir) {
+        profile_already_open = browser_open(dir);
+        if label.is_file() && !profile_already_open {
             if let Ok(page) = reqwest::Url::from_file_path(&label) {
                 spawn(page.as_str())?;
                 let until = std::time::Instant::now() + Duration::from_secs(15);
@@ -721,14 +729,48 @@ pub fn open(url: &str, target: &Target) -> Result<(), String> {
                     std::thread::sleep(Duration::from_millis(250));
                 }
                 std::thread::sleep(Duration::from_millis(750));
+                waited_for_browser = true;
             }
         }
     }
     spawn(url)?;
     if let Target::Profile(dir) = target {
         let _ = std::fs::write(dir.join(OPENED), millis(std::time::SystemTime::now()).to_string());
+        if !profile_already_open && !waited_for_browser {
+            let until = std::time::Instant::now() + Duration::from_secs(15);
+            while !browser_open(dir) && std::time::Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(250));
+            }
+        }
+        // Always stagger consecutive tab opens into a profile (including between tab 1 and tab 2)
+        // so Chrome processes each tab smoothly without freezing the desktop.
+        std::thread::sleep(Duration::from_millis(750));
     }
     Ok(())
+}
+
+/// Opens a verified provider sign-in URL in the system's default browser (when the user chose
+/// `Window::System`).
+pub fn open_default(url: &str) -> Result<(), String> {
+    if !allowed_url(url) {
+        return Err("signin_url_rejected".into());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        std::process::Command::new("rundll32.exe")
+            .args(["url.dll,FileProtocolHandler", url])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map(|_| ())
+            .map_err(|_| "signin_browser_missing".to_string())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = url;
+        Err("signin_browser_missing".into())
+    }
 }
 
 /// The environment that makes a Claude sign-in open its page in `target`: `BROWSER` names this
@@ -1164,7 +1206,8 @@ mod tests {
     #[test]
     fn only_provider_pages_over_https_are_opened() {
         for ok in ["https://claude.ai/oauth/authorize?x=1", "https://claude.com/cai/oauth/authorize", "https://platform.claude.com/oauth/authorize",
-            "https://auth.openai.com/oauth/authorize?redirect_uri=http%3A%2F%2F127.0.0.1%3A1455"] {
+            "https://auth.openai.com/oauth/authorize?redirect_uri=http%3A%2F%2F127.0.0.1%3A1455",
+            "https://accounts.google.com/o/oauth2/v2/auth?response_type=code&client_id=test"] {
             assert!(allowed_url(ok), "{ok}");
         }
         for bad in ["http://claude.ai/oauth", "https://claude.ai.example.invalid/", "https://evilclaude.ai/", "file:///C:/x", "https://u:p@claude.ai/",

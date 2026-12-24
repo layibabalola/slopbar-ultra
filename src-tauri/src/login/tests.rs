@@ -111,6 +111,7 @@ fn startup_cleanup_keeps_fresh_unmarked_and_linked_directories() {
         distro: None,
         claude_dir: None,
         codex_dir: None,
+        gemini_dir: None,
     };
     #[cfg(unix)]
     {
@@ -139,6 +140,7 @@ fn source(home: &Path) -> Source {
         distro: None,
         claude_dir: None,
         codex_dir: None,
+        gemini_dir: None,
     }
 }
 
@@ -165,15 +167,22 @@ fn exported_credentials_are_never_logged_out_even_if_folder_deletion_failed() {
         prepare(&dir, provider, action(provider, false)).unwrap();
         let (file, data) = match provider {
             Provider::Claude => (
-                ".credentials.json",
+                dir.join(".credentials.json"),
                 br#"{"claudeAiOauth":{"refreshToken":"exported"}}"#.as_slice(),
             ),
             Provider::Codex => (
-                "auth.json",
+                dir.join("auth.json"),
                 br#"{"tokens":{"refresh_token":"exported"}}"#.as_slice(),
             ),
+            Provider::Gemini => {
+                std::fs::create_dir_all(dir.join(".gemini")).unwrap();
+                (
+                    dir.join(".gemini").join("oauth_creds.json"),
+                    br#"{"refresh_token":"exported"}"#.as_slice(),
+                )
+            }
         };
-        std::fs::write(dir.join(file), data).unwrap();
+        std::fs::write(&file, data).unwrap();
         // Windows cannot delete an exclusively opened file, matching antivirus or
         // indexer contention. Linux recreates the leftover after handoff instead.
         #[cfg(windows)]
@@ -182,17 +191,17 @@ fn exported_credentials_are_never_logged_out_even_if_folder_deletion_failed() {
             std::fs::OpenOptions::new()
                 .read(true)
                 .share_mode(0)
-                .open(dir.join(file))
+                .open(&file)
                 .unwrap()
         };
         handoff(&dir, provider).unwrap();
         #[cfg(windows)]
         {
-            assert!(dir.join(file).exists());
+            assert!(file.exists());
             drop(locked);
         }
         #[cfg(not(windows))]
-        std::fs::write(dir.join(file), data).unwrap();
+        std::fs::write(&file, data).unwrap();
         let owner: Owner =
             serde_json::from_slice(&std::fs::read(dir.join("slopbar-owner.json")).unwrap())
                 .unwrap();

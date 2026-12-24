@@ -116,6 +116,7 @@ fn provider_name(p: crate::accounts::Provider) -> &'static str {
     match p {
         crate::accounts::Provider::Claude => "Claude",
         crate::accounts::Provider::Codex => "Codex",
+        crate::accounts::Provider::Gemini => "Gemini",
     }
 }
 

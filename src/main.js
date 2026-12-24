@@ -3,7 +3,7 @@ import { MARK } from "./marks.js";
 import { observeFrontend } from "./diagnostics.js";
 import { creditAdviceText } from "./alerts.js";
 import { sparkline } from "./sparkline.js";
-import { accountTip, cliSignInText } from "./accounttext.js";
+import { accountTip, cliSignInText, driftLines, switchFeedback } from "./accounttext.js";
 import { orderAccounts } from "./accountorder.js";
 
 const { invoke } = window.__TAURI__.core;
@@ -109,9 +109,13 @@ listen("update-installed", ({ payload: version }) => showToast(t("updatedTo", { 
 if (IS_DOCK) listen("compact-toggled", ({ payload: on }) => showToast(t(on ? "compactOn" : "compactOff")));
 
 listen("account-switched", ({ payload: s }) => {
-  const name = PROVIDER_NAME[s.provider];
+  const name = PROVIDER_NAME[s.provider] + " CLI";
   showToast(t(s.auto ? "switchedAuto" : "switched", { provider: name, to: s.to ?? "" }));
 });
+
+let switching = false;
+listen("desktop-use-status", ({ payload }) => showToast(payload.message));
+listen("switch-not-held", ({ payload }) => showToast(PROVIDER_NAME[payload] + " · " + t("switch_not_held")));
 
 function renderCompact(snap) {
   let items;
@@ -119,7 +123,7 @@ function renderCompact(snap) {
   else if (!snap.accounts.length) items = [`<span class="dim">${t("noAccounts")}</span>`];
   else if (toast) items = [`<span class="chip toast">${esc(toast)}</span>`];
   else {
-    const shown = ["claude", "codex"]
+    const shown = ["gemini", "claude", "codex"]
       .map((p) => snap.accounts.find((a) => a.provider === p && a.active) ?? snap.accounts.find((a) => a.provider === p))
       .filter(Boolean);
     items = shown.map(chip);
@@ -128,7 +132,7 @@ function renderCompact(snap) {
   $widget.setAttribute("aria-label", t("title"));
 }
 
-const PROVIDER_NAME = { claude: "Claude", codex: "Codex" };
+const PROVIDER_NAME = { claude: "Claude", codex: "Codex", gemini: "Gemini" };
 
 const accountName = (a) => a.alias || a.email || t("unknownAccount");
 
@@ -159,6 +163,7 @@ function overlapLine(a) {
 // The CLI and the desktop app here on different accounts, on the full card.
 function seatsLine(a) {
   const s = seatsText(a);
+  if (!s.chip) return "";
   return s.line ? `<div class="overlap seats" role="note" title="${esc(s.line)}"><span class="overlap-icon" aria-hidden="true"></span><span>${esc(s.line)}</span></div>` : "";
 }
 
@@ -194,6 +199,20 @@ function renderDetails(snap) {
   const notice = document.getElementById("panel-notice");
   notice.textContent = toast ?? "";
   notice.hidden = !toast;
+  const drift = document.getElementById("desktop-drift");
+  const seen = new Set();
+  const notices = [];
+  for (const a of snap.accounts) {
+    if (!a.seats || seen.has(a.provider)) continue;
+    const line = document.createElement("div");
+    line.dataset.provider = a.provider;
+    line.classList.toggle("separate", !seatsText(a).chip);
+    line.textContent = driftLines([a]);
+    notices.push(line);
+    seen.add(a.provider);
+  }
+  drift.replaceChildren(...notices);
+  drift.hidden = !notices.length;
   $updated.textContent = snap.updated_at ? time(snap.updated_at) : "";
   renderCompactOffer(snap);
   if (!snap.accounts.length) {
@@ -204,7 +223,7 @@ function renderDetails(snap) {
   const layout = current?.compact_flyout ? "compact" : "full";
   if ($accounts.dataset.layout !== layout) { $accounts.replaceChildren(); $accounts.dataset.layout = layout; }
   if (layout === "compact") { renderCompactList(snap); return; }
-  const groups = ["claude", "codex"]
+  const groups = ["gemini", "claude", "codex"]
     .map((p) => [p, providerAccounts(snap, p)])
     .filter(([, list]) => list.length);
   patch($accounts, groups.map(([provider, list]) => `
@@ -232,7 +251,7 @@ function renderDetails(snap) {
             ${a.plan ? `<span class="plan">${esc(a.plan)}</span>` : ""}
             ${sparkline(trails[`${provider}:${a.id}`], { silent: !!from })}
             ${a.active
-              ? `<span class="in-use ${a.pending ? "pending" : ""}">${t("inUse")}</span>`
+              ? `<span class="in-use">${a.seats ? "CLI" : t("inUse")}</span>`
               : `<button class="use" data-provider="${provider}" data-id="${esc(a.id)}">${t("use")}</button>`}
           </div>
           ${seatsLine(a)}
@@ -253,13 +272,18 @@ function renderDetails(snap) {
     </section>`).join(""));
 }
 
+/** The compact row's monitoring mark: an eye, struck through. It is drawn rather than a font glyph
+ * because U+ED1A, the eye-slash, is in Segoe Fluent Icons only: Windows 10 has just Segoe MDL2
+ * Assets, which lacks it, so there the mark had no glyph to show. */
+const MONITOR_OFF_ICON = `<svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"><path d="M1.5 8c1.6-2.9 3.8-4.5 6.5-4.5s4.9 1.6 6.5 4.5c-1.6 2.9-3.8 4.5-6.5 4.5S3.1 10.9 1.5 8z"/><circle cx="8" cy="8" r="2"/><path d="M2.5 2.5l11 11"/></svg>`;
+
 /** One line per account: provider mark, name, the binding window's %, the sparkline, and Use;
  * under the name, the machines it is in use on. Only an account without monitoring carries a
  * mark for it (the exception, so most rows stay bare); clicking it starts the same sign-in as the
  * full card's Connect monitoring. The row's tooltip says everything the full card would
  * (accountTip), and screen readers get the same text as the row's description. */
 function renderCompactList(snap) {
-  const list = ["claude", "codex"].flatMap((p) => providerAccounts(snap, p));
+  const list = ["gemini", "claude", "codex"].flatMap((p) => providerAccounts(snap, p));
   patch($accounts, `<div class="compact-list" role="list" aria-label="${esc(t("title"))}">${list.map((a, i) => {
     const key = `${a.provider}:${a.id}`;
     // Another computer's newer reading while this one has none fresh, marked as such: its number
@@ -268,8 +292,14 @@ function renderCompactList(snap) {
     const w = r.shared ? peak({ windows: currentWindows(r) }) : a.stale || a.error ? null : peak(a);
     // A saved CLI sign-in that ended is a problem too: Use would stop the CLI.
     const cli = cliSignInText(a);
-    // While another computer covers it, a monitoring sign-in to make here is no "!" (Health: a warning).
-    const problem = (coveredMonitoring(a) ? "" : accountErrorText(PROVIDER_NAME[a.provider], a)) || (cli?.ended ? cli.label : "");
+    // While another computer covers it, a monitoring sign-in to make here is no "!" (Health: a warning),
+    // except for Gemini, where every machine monitors independently. No monitoring is the eye-slash's
+    // to say, for every provider, also when it is the error ("monitor_setup": connect monitoring to
+    // read it while idle). A token-only login has no account to connect: no eye-slash.
+    const monitorMark = !a.monitor_connected && !String(a.id ?? "").startsWith("token:");
+    const askedToConnect = monitorMark && (a.error ?? a.monitor_error) === "monitor_setup";
+    const problem = ((coveredMonitoring(a) && a.provider !== "gemini") || askedToConnect ? "" : accountErrorText(PROVIDER_NAME[a.provider], a))
+      || (cli?.ended ? cli.label : "");
     const used = w ? `${Math.round(w.used_percent)}%` : "—";
     const usedText = w ? [`${windowLabel(w)}: ${used} ${t("used")}`, r.from].filter(Boolean).join(", ") : t("usageUnknown");
     const tip = accountTip(a, { sub: subs[key], trail: r.shared ? null : trails[key], creditAdvice: creditAdvice[key] });
@@ -282,12 +312,12 @@ function renderCompactList(snap) {
         <span class="who"><span class="name">${esc(accountName(a))}</span>${where
           ? `<small class="where"><span class="glyph" aria-hidden="true">\uE977</span>${esc(where)}</small>` : ""}</span>
         ${problem ? `<span class="problem" role="img" aria-label="${esc(problem)}">!</span>` : ""}
-        ${a.monitor_connected ? "" : `<button class="monitor mark" data-provider="${a.provider}" data-id="${esc(a.id)}" title="${esc(t("monitorMark"))}" aria-label="${esc(`${t("monitorConnect")}: ${accountName(a)}`)}"><span class="overlap-icon" aria-hidden="true">\uED1A</span></button>`}
+        ${monitorMark ? `<button class="monitor mark" data-provider="${a.provider}" data-id="${esc(a.id)}" title="${esc(t("monitorMark"))}" aria-label="${esc(`${t("monitorConnect")}: ${accountName(a)}`)}">${MONITOR_OFF_ICON}</button>` : ""}
         ${overlapBadge(a)}
         ${sparkline(trails[key], { tooltip: false, silent: r.shared })}
         <b class="pct ${r.shared ? "shared" : ""}" style="color:${w ? color(w.used_percent) : "var(--text-2)"}" aria-label="${esc(usedText)}">${r.shared && w ? `<span class="glyph" aria-hidden="true">\uE977</span>` : ""}${used}</b>
         ${a.active
-          ? `<span class="in-use ${a.pending ? "pending" : ""}">${t("inUse")}</span>`
+          ? `<span class="in-use">${a.seats ? "CLI" : t("inUse")}</span>`
           : `<button class="use" data-provider="${a.provider}" data-id="${esc(a.id)}" aria-label="${esc(`${t("use")} ${accountName(a)}`)}">${t("use")}</button>`}
       </div>`;
   }).join("")}</div>`);
@@ -363,21 +393,24 @@ $accounts.addEventListener("click", async (e) => {
     return;
   }
   const button = e.target.closest("button.use");
-  if (!button) return;
+  if (!button || switching) return;
   const { provider, id } = button.dataset;
+  switching = true;
   button.disabled = true;
   button.classList.add("busy");
-  // Show the new active account right away; the backend confirms (or reverts) it.
-  const before = lastSnap;
-  render({
-    ...lastSnap,
-    accounts: lastSnap.accounts.map((a) => (a.provider === provider ? { ...a, active: a.id === id, pending: a.id === id } : a)),
-  });
+  showToast(t("switching"));
   try {
-    render(await invoke("switch_account", { provider, id }));
+    const reply = await invoke("switch_account", { provider, id });
+    render(reply);
+    const feedback = switchFeedback(reply, provider, id);
+    if (feedback) showToast(feedback);
   } catch (err) {
-    render(before);
+    render(await invoke("get_usage").catch(() => lastSnap));
     showToast(errorText(PROVIDER_NAME[provider], String(err)));
+  } finally {
+    switching = false;
+    button.disabled = false;
+    button.classList.remove("busy");
   }
 });
 

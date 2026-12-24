@@ -16,6 +16,8 @@ const CLAUDE_TOKEN_URL: &str = "https://platform.claude.com/v1/oauth/token";
 const CLAUDE_CLIENT_ID: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
 const CODEX_TOKEN_URL: &str = "https://auth.openai.com/oauth/token";
 const CODEX_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
+const GEMINI_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
+const GEMINI_REVOKE_URL: &str = "https://oauth2.googleapis.com/revoke";
 
 pub fn key(slot: &Slot) -> String {
     format!("{}:{}", slot.provider.name(), slot.id)
@@ -114,6 +116,7 @@ pub fn token_host(provider: Provider) -> &'static str {
     match provider {
         Provider::Claude => "platform.claude.com",
         Provider::Codex => "auth.openai.com",
+        Provider::Gemini => "oauth2.googleapis.com",
     }
 }
 
@@ -433,10 +436,7 @@ impl Monitor {
         cli_slots: &[Slot],
         revoke: &impl Revoke,
     ) -> Result<(), String> {
-        if expected.provider != login.provider
-            || expected.id != login.id
-            || login.id.starts_with("token:")
-        {
+        if !Slot::same_account(expected.provider, &expected.id, expected.email.as_deref(), login) {
             return Err("monitor_wrong_account".into());
         }
         let refresh = refresh_token(login)
@@ -455,8 +455,8 @@ impl Monitor {
         }
         let session = Session {
             version: 1,
-            provider: login.provider,
-            id: login.id.clone(),
+            provider: expected.provider,
+            id: expected.id.clone(),
             access_token: access,
             refresh_token: refresh.to_string(),
             account_id,
@@ -788,6 +788,7 @@ fn refresh_token(slot: &Slot) -> Option<&str> {
     match slot.provider {
         Provider::Claude => slot.data["credentials"]["claudeAiOauth"]["refreshToken"].as_str(),
         Provider::Codex => slot.data["auth"]["tokens"]["refresh_token"].as_str(),
+        Provider::Gemini => slot.data["oauth_creds"]["refresh_token"].as_str(),
     }
 }
 
@@ -797,6 +798,9 @@ fn expiry(slot: &Slot) -> Option<DateTime<Utc>> {
             .as_i64()
             .and_then(DateTime::from_timestamp_millis),
         Provider::Codex => slot.access().and_then(|(token, _)| jwt_expiry(&token)),
+        Provider::Gemini => slot.data["oauth_creds"]["expiry_date"]
+            .as_i64()
+            .and_then(DateTime::from_timestamp_millis),
     }
 }
 
@@ -854,11 +858,15 @@ struct Api<'a>(&'a reqwest::Client, Option<&'a diagnostics::Recorder>);
 
 impl Refresh for Api<'_> {
     async fn refresh(&self, session: &Session) -> Result<Reply, Failure> {
-        let (url, client_id) = match session.provider {
-            Provider::Claude => (CLAUDE_TOKEN_URL, CLAUDE_CLIENT_ID),
-            Provider::Codex => (CODEX_TOKEN_URL, CODEX_CLIENT_ID),
+        let (url, client_id, client_secret) = match session.provider {
+            Provider::Claude => (CLAUDE_TOKEN_URL, CLAUDE_CLIENT_ID.to_string(), None),
+            Provider::Codex => (CODEX_TOKEN_URL, CODEX_CLIENT_ID.to_string(), None),
+            Provider::Gemini => {
+                let (id, secret) = crate::cli::gemini_oauth_client();
+                (GEMINI_TOKEN_URL, id, secret)
+            }
         };
-        self.refresh_at(session, url, client_id).await
+        self.refresh_at_with_secret(session, url, &client_id, client_secret.as_deref()).await
     }
 }
 
@@ -866,11 +874,21 @@ impl Api<'_> {
     fn http_event(&self, session: &Session, endpoint: diagnostics::Endpoint, status: Option<u16>, network: Option<diagnostics::Network>, started: std::time::Instant) {
         if let Some(r) = self.1 { r.record(Some(session.provider), Some(&session.id), Event::Http { endpoint, status, network, elapsed_ms: diagnostics::millis(started) }); }
     }
+    #[cfg(test)]
     async fn refresh_at(
         &self,
         session: &Session,
         url: &str,
         client_id: &str,
+    ) -> Result<Reply, Failure> {
+        self.refresh_at_with_secret(session, url, client_id, None).await
+    }
+    async fn refresh_at_with_secret(
+        &self,
+        session: &Session,
+        url: &str,
+        client_id: &str,
+        client_secret: Option<&str>,
     ) -> Result<Reply, Failure> {
         let mut fields = json!({ "grant_type": "refresh_token", "refresh_token": session.refresh_token, "client_id": client_id });
         if session.provider == Provider::Claude {
@@ -881,6 +899,10 @@ impl Api<'_> {
             } else {
                 session.scopes.join(" ")
             });
+        } else if session.provider == Provider::Gemini {
+            if let Some(secret) = client_secret {
+                fields["client_secret"] = json!(secret);
+            }
         }
         let request = self
             .0
@@ -937,6 +959,7 @@ impl Revoke for Api<'_> {
                 CLAUDE_CLIENT_ID,
             ),
             Provider::Codex => ("https://auth.openai.com/oauth/revoke", CODEX_CLIENT_ID),
+            Provider::Gemini => (GEMINI_REVOKE_URL, ""),
         };
         self.revoke_at(session, url, client_id).await
     }
@@ -944,9 +967,19 @@ impl Revoke for Api<'_> {
 impl Api<'_> {
     async fn revoke_at(&self, session: &Session, url: &str, client_id: &str) -> bool {
         let started = std::time::Instant::now();
-        let result = self.0.post(url).timeout(std::time::Duration::from_secs(5))
-            .json(&json!({"token": session.refresh_token, "token_type_hint": "refresh_token", "client_id": client_id}))
-            .send().await;
+        let target = if session.provider == Provider::Gemini {
+            reqwest::Url::parse_with_params(url, &[("token", session.refresh_token.as_str())])
+                .map_or_else(|_| url.to_string(), |u| u.to_string())
+        } else {
+            url.to_string()
+        };
+        let req = self.0.post(target).timeout(std::time::Duration::from_secs(5));
+        let req = if session.provider == Provider::Gemini {
+            req
+        } else {
+            req.json(&json!({"token": session.refresh_token, "token_type_hint": "refresh_token", "client_id": client_id}))
+        };
+        let result = req.send().await;
         match result {
             Ok(r) => { self.http_event(session, diagnostics::Endpoint::Revoke, Some(r.status().as_u16()), None, started); r.status().is_success() },
             Err(e) => { self.http_event(session, diagnostics::Endpoint::Revoke, None, Some(network_kind(&e)), started); false },

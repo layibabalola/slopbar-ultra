@@ -37,7 +37,8 @@ pub fn parse(args: &[String]) -> Result<Helper, String> {
             let provider = match it.next().map(String::as_str) {
                 Some("claude") => Provider::Claude,
                 Some("codex") => Provider::Codex,
-                _ => return Err("--pick needs claude or codex".into()),
+                Some("gemini") => Provider::Gemini,
+                _ => return Err("--pick needs claude, codex or gemini".into()),
             };
             let (mut pid, mut purpose, mut expected_percent) = (None, None, None);
             while let Some(flag) = it.next() {
@@ -51,7 +52,7 @@ pub fn parse(args: &[String]) -> Result<Helper, String> {
             }
             Ok(Helper::Pick { provider, pid: pid.ok_or("--pick needs --pid")?, purpose, expected_percent })
         }
-        _ => Err("usage: --pick <claude|codex> --pid <n> [--purpose <text>] [--percent <n>] | --release <lease id>".into()),
+        _ => Err("usage: --pick <claude|codex|gemini> --pid <n> [--purpose <text>] [--percent <n>] | --release <lease id>".into()),
     }
 }
 
@@ -97,7 +98,9 @@ mod tests {
         assert_eq!(parse(&args(&["--pick", "claude", "--pid", "7", "--purpose", " "])).unwrap(),
             Helper::Pick { provider: Provider::Claude, pid: 7, purpose: None, expected_percent: None });
         assert_eq!(parse(&args(&["--release", "lease-1"])).unwrap(), Helper::Release { lease_id: "lease-1".into() });
-        for bad in [&["--pick", "gemini", "--pid", "1"][..], &["--pick", "claude"], &["--pick", "claude", "--pid"], &["--pick", "claude", "--pid", "x"],
+        assert_eq!(parse(&args(&["--pick", "gemini", "--pid", "9"])).unwrap(),
+            Helper::Pick { provider: Provider::Gemini, pid: 9, purpose: None, expected_percent: None });
+        for bad in [&["--pick", "bogus", "--pid", "1"][..], &["--pick", "claude"], &["--pick", "claude", "--pid"], &["--pick", "claude", "--pid", "x"],
                     &["--pick", "claude", "--pid", "1", "--percent", "300"], &["--pick", "claude", "--pid", "1", "--force", "1"], &["--release"], &[]] {
             assert!(parse(&args(bad)).is_err(), "{bad:?}");
         }

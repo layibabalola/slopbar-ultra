@@ -28,7 +28,7 @@ exports.runResetScheduleMatrix = async function(settings, panel, original) {
   ];
   const failures=[];
   let passed=0;
-  for (const provider of ['claude','codex']) for (const [mode, connected, monitor_error, active] of modes) {
+  for (const provider of ['claude','codex','gemini']) for (const [mode, connected, monitor_error, active] of modes) {
     for (const [name, windows, labels, stale=false] of cases) {
       const title=`${provider}/${mode}/${name}`;
       const account={id:'schedule-fixture',provider,email:'schedule@example.invalid',alias:null,org:null,

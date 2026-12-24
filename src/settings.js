@@ -1,7 +1,7 @@
 import { MARK } from "./marks.js";
 import { observeFrontend } from "./diagnostics.js";
 import { sparkline } from "./sparkline.js";
-import { money, pct, amount, renewalText, adviceText, creditsLine, extraUsageLine, cliSignInText } from "./accounttext.js";
+import { money, pct, amount, renewalText, adviceText, creditsLine, extraUsageLine, cliSignInText, driftLines, switchFeedback } from "./accounttext.js";
 import { adviceCard, machinesCard } from "./advicetext.js";
 import { t, translateDom, setLanguage, setSystemLocale, setThisMachine, setSharing, LANGUAGES, resetText, groupResets, errorText, accountErrorText, duration, shortDate, shortDay, dayTime, windowLabel, windowResetText, visibleResetWindows, placesText, overlapText, seatsText, shownReading, currentWindows } from "./i18n.js";
 
@@ -12,7 +12,7 @@ observeFrontend("settings");
 document.documentElement.dataset.loading = "1";
 
 const REFRESH_OPTIONS = [1, 5, 15, 30];
-const PROVIDERS = [["claude", "Claude"], ["codex", "Codex"]];
+const PROVIDERS = [["gemini", "Gemini"], ["claude", "Claude"], ["codex", "Codex"]];
 /** A provider's name ("Claude") from its key ("claude"), as errorText takes it; "" when unknown. */
 const providerName = (key) => PROVIDERS.find(([p]) => p === key)?.[1] ?? "";
 const $ = (id) => document.getElementById(id);
@@ -160,7 +160,7 @@ function signInChips(p, a) {
   // Ended on the provider's fixed limit (`monitor_renewal`) reads as such, not as a rejection.
   const ended = a.monitor_renewal === "ended";
   const monitoring = !ended && a.monitor_connected && ["monitor_reconnect", "monitor_wrong_account", "monitor_uncertain"].includes(a.monitor_error ?? a.error);
-  const cli = p === "claude" ? "claude /login" : "codex login";
+  const cli = p === "claude" ? "claude /login" : p === "codex" ? "codex login" : "gemini";
   // The saved CLI sign-in of an account not in use that ended or ends soon: Use would stop the CLI.
   const ends = cliSignInText(a);
   return [
@@ -202,15 +202,33 @@ function rotateControl(key) {
   return `<label class="web-use" title="${esc(hint)}">${t("graceful")} <select data-rotate-at="${esc(key)}">${options.join("")}</select></label>`;
 }
 
+let switching = false;
+const useNotices = new Map();
+function useNotice(provider, text) {
+  useNotices.set(provider, text);
+  if (settings) renderAccounts();
+  if (text) $(`use-notice-${provider}`)?.scrollIntoView({ block: "nearest" });
+}
+listen("desktop-use-status", ({ payload }) => {
+  if (snapshot?.accounts.some(a => a.provider === payload.provider && a.id === payload.id && a.active))
+    useNotice(payload.provider, payload.message);
+});
+listen("switch-not-held", ({ payload }) => useNotice(payload, t("switch_not_held")));
+
 function renderAccounts() {
   patch($("accounts"), PROVIDERS.filter(([p]) => settings.providers[p]).map(([p, name]) => {
     const list = snapshot.accounts.filter((a) => a.provider === p);
+    const drift = driftLines(list);
     const rule = settings.balancer[p];
     return `
       <div class="provider">
         <div class="provider-head">
           <span class="logo ${p}">${MARK[p]}</span><h3>${name}</h3>
           <button class="btn" data-add="${p}"><svg viewBox="0 0 16 16"><path d="M8 3v10M3 8h10"/></svg>${t("addAccount")}</button>
+        </div>
+        <div data-key="status-${p}" role="status">
+          ${useNotices.get(p) ? `<p id="use-notice-${p}" class="hint notice">${esc(useNotices.get(p))}</p>` : ""}
+          ${drift ? `<p class="hint notice ${settings[p + "_desktop"]?.mode === "separate" ? "separate" : "drift"}">${esc(drift)}</p>` : ""}
         </div>
         <div class="group">
           ${list.length ? list.map((a) => accountRow(p, a)).join("") : `<div class="empty">${t("noAccounts")}</div>`}
@@ -258,7 +276,7 @@ $("accounts").addEventListener("click", async (e) => {
   const revokeAll = e.target.closest("[data-revoke-all]");
   if (revokeAll) {
     const { revokeAll: provider, id, active } = revokeAll.dataset;
-    const cli = provider === "claude" ? "claude /logout" : "codex logout";
+    const cli = provider === "claude" ? "claude /logout" : provider === "codex" ? "codex logout" : "gemini";
     if (!confirm(t("revokeAllConfirm", { cli }))) return;
     // The saved CLI login is only offered for removal when the account is not in use.
     const removeSlot = !active && confirm(t("revokeAllRemoveSlot"));
@@ -287,19 +305,26 @@ $("accounts").addEventListener("click", async (e) => {
   const remove = e.target.closest("[data-remove]");
   const use = e.target.closest("[data-use]");
   if (use) {
+    if (switching) return;
     const { use: provider, id } = use.dataset;
     // Its saved CLI sign-in ended: switching stops the CLI until it signs in again, so ask first.
     const cli = cliSignInText(snapshot.accounts.find((a) => a.provider === provider && a.id === id) ?? {});
     if (cli?.ended && !confirm(`${cli.label}\n\n${cli.hint}`)) return;
-    const before = snapshot;
-    // Mark the new account at once; the backend confirms (or reverts) it.
-    snapshot = { ...snapshot, accounts: snapshot.accounts.map((a) => (a.provider === provider ? { ...a, active: a.id === id } : a)) };
-    renderAccounts();
+    switching = true;
+    use.disabled = true;
+    useNotice(provider, t("switching"));
     try {
       snapshot = await invoke("switch_account", { provider, id });
+      // The provider banner follows live drift and clears as soon as the desktop catches up.
+      const mismatch = snapshot.accounts.some(a => a.provider === provider && a.id === id && a.seats);
+      useNotice(provider, mismatch && !snapshot.desktop?.status && snapshot.switched_to_requested && !snapshot.cli_signin_ended_at
+        ? "" : switchFeedback(snapshot, provider, id));
     } catch (err) {
-      snapshot = before;
-      alert(errorText(providerName(provider), String(err)));
+      snapshot = await invoke("get_usage").catch(() => snapshot);
+      useNotice(provider, errorText(providerName(provider), String(err)));
+    } finally {
+      use.disabled = false;
+      switching = false;
     }
     renderAccounts();
   } else if (add) {
@@ -554,7 +579,7 @@ function renderSubscriptions() {
         <div class="group">
           ${list.length ? list.map(subscriptionRow).join("") : `<div class="empty">${t("noAccounts")}</div>`}
         </div>
-        <p class="hint">${t(p === "claude" ? "subClaudeFree" : "subCodexFree")}</p>
+        <p class="hint">${t(p === "claude" ? "subClaudeFree" : p === "codex" ? "subCodexFree" : "subGeminiFree")}</p>
         ${p === "codex" && since ? `<p class="hint">${esc(t("subCodexLocal", { d: shortDate(since) }))}</p>` : ""}
       </div>`;
   }).join("") + spendCard());
@@ -970,6 +995,7 @@ async function render() {
 
   $("claude").checked = settings.providers.claude;
   $("codex").checked = settings.providers.codex;
+  $("gemini").checked = settings.providers.gemini;
   $("wsl-accounts").innerHTML = ["auto", "on", "off"].map((v) => `<option value="${v}">${t(`wsl_${v}`)}</option>`).join("");
   $("wsl-accounts").value = settings.wsl_accounts ?? "auto";
   $("signin-window").innerHTML = ["profile", "private", "system"].map((v) => `<option value="${v}">${t(`signinWindow_${v}`)}</option>`).join("");
@@ -982,7 +1008,24 @@ async function render() {
   $("crash-records").checked = settings.crash_records;
   $("auto-monitoring").checked = settings.auto_connect_monitoring;
   $("auto-monitoring-new").checked = settings.auto_connect_new_accounts;
-  $("switch-desktop").checked = settings.switch_desktop;
+  for (const p of ["claude", "gemini"]) {
+    const rule = settings[p + "_desktop"] ?? {};
+    const mode = rule.mode ?? "warn";
+    const selector = $("desktop-" + p);
+    selector.replaceChildren(...["warn", "follow", "separate"].map(key => new Option(t("desktop_" + key), key)));
+    selector.value = mode;
+    const guide = $("guide-" + p);
+    const automatic = $("automatic-" + p);
+    automatic.disabled = mode === "separate";
+    automatic.checked = !automatic.disabled && rule.switch_after_use !== false;
+    guide.closest(".row").hidden = automatic.checked || automatic.disabled;
+    guide.disabled = mode === "separate";
+    guide.checked = !guide.disabled && !!rule.guide_after_use;
+    $("desktop-" + p + "-hint").textContent = [t("desktop_" + mode + "Hint"), automatic.checked ? t("automaticHint") : ""].filter(Boolean).join(" ");
+  }
+  $("automatic-codex").checked = settings.codex_switch_after_use !== false;
+  $("codex-restart").closest(".row").hidden = $("automatic-codex").checked;
+  $("codex-restart").checked = !!settings.codex_restart_reminder;
   $("sharing-open-browser").checked = settings.sharing_open_browser;
   $("compact-flyout").checked = settings.compact_flyout;
   $("compact-flyout-hint").textContent = snapshot.accounts.length > COMPACT_SUGGEST_ABOVE && !settings.compact_flyout
@@ -1021,6 +1064,7 @@ $("language").addEventListener("change", (e) => update({ language: e.target.valu
 $("refresh").addEventListener("change", (e) => update({ refresh_minutes: Number(e.target.value) }));
 $("claude").addEventListener("change", (e) => update({ providers: { ...settings.providers, claude: e.target.checked } }));
 $("codex").addEventListener("change", (e) => update({ providers: { ...settings.providers, codex: e.target.checked } }));
+$("gemini").addEventListener("change", (e) => update({ providers: { ...settings.providers, gemini: e.target.checked } }));
 // This choice belongs to one installation. Never save or synchronize it as a regular setting.
 let reporting;
 function renderReporting() {
@@ -1058,7 +1102,15 @@ $("export-diagnostics").addEventListener("click", async () => {
 $("crash-records").addEventListener("change", (e) => update({ crash_records: e.target.checked }));
 $("auto-monitoring").addEventListener("change", (e) => update({ auto_connect_monitoring: e.target.checked }));
 $("auto-monitoring-new").addEventListener("change", (e) => update({ auto_connect_new_accounts: e.target.checked }));
-$("switch-desktop").addEventListener("change", (e) => update({ switch_desktop: e.target.checked }));
+for (const p of ["claude", "gemini"]) {
+  const key = p + "_desktop";
+  const change = patch => update({ [key]: { ...settings[key], ...patch } });
+  $("desktop-" + p).addEventListener("change", e => change({ mode: e.target.value }));
+  $("automatic-" + p).addEventListener("change", e => change({ switch_after_use: e.target.checked }));
+  $("guide-" + p).addEventListener("change", e => change({ guide_after_use: e.target.checked }));
+}
+$("automatic-codex").addEventListener("change", e => update({ codex_switch_after_use: e.target.checked }));
+$("codex-restart").addEventListener("change", e => update({ codex_restart_reminder: e.target.checked }));
 $("sharing-open-browser").addEventListener("change", (e) => update({ sharing_open_browser: e.target.checked }));
 $("wsl-accounts").addEventListener("change", (e) => update({ wsl_accounts: e.target.value }));
 $("signin-window").addEventListener("change", (e) => update({ signin_window: e.target.value }));
@@ -1118,11 +1170,11 @@ function renderGuide() {
     <p class="hint guide-intro">${t("guideIntro")}</p>
     <ol class="guide-steps">
       ${guideStep(1, t("guideFindTitle"), list.length ? "done" : "todo",
-        `<p>${esc(list.length ? t("guideFound", { claude: count("claude"), codex: count("codex") }) : t("guideFoundNone"))}</p>`)}
+        `<p>${esc(list.length ? t("guideFound", { claude: count("claude"), codex: count("codex"), gemini: count("gemini") }) : t("guideFoundNone"))}</p>`)}
       ${guideStep(2, t("guideMonitorTitle"), list.length && !waiting.length ? "done" : "todo", `
         <p>${t("guideMonitorBody")} ${esc(list.length ? (waiting.length ? t("guideMonitorCount", { n: monitored.length, total: list.length }) : t("guideMonitorAll")) : "")}</p>
         ${waiting.length ? `<ul class="guide-accounts">${waiting.map((a) => `
-          <li><span class="logo ${a.provider}" role="img" aria-label="${a.provider === "claude" ? "Claude" : "Codex"}">${MARK[a.provider]}</span><span class="guide-name">${esc(name(a))}</span>
+          <li><span class="logo ${a.provider}" role="img" aria-label="${providerName(a.provider)}">${MARK[a.provider]}</span><span class="guide-name">${esc(name(a))}</span>
             <button class="btn" data-guide-monitor="${a.provider}" data-id="${esc(a.id)}" aria-label="${esc(t("onAccount", { action: t("monitorConnect"), name: name(a) }))}">${t("monitorConnect")}</button></li>`).join("")}</ul>` : ""}
         <p class="hint">${t(settings.auto_connect_monitoring ? "guideAutoOn" : "guideAutoOff")}</p>`)}
       ${guideStep(3, t("guideShareTitle"), settings.presence_folder || settings.presence_remote ? "done" : "optional", `
@@ -1720,7 +1772,7 @@ $("bulk-remove").addEventListener("click", async () => {
   await loadBulk();
   const list = bulk.lapsed.remove;
   if (!list.length) return;
-  const lines = list.map((a) => `• ${who(a)} (${a.provider === "claude" ? "Claude" : "Codex"}) — ${t("bulkEnded", { d: shortDay(a.ended) })}`);
+  const lines = list.map((a) => `• ${who(a)} (${providerName(a.provider)}) — ${t("bulkEnded", { d: shortDay(a.ended) })}`);
   if (!confirm(`${t("bulkRemoveConfirm", { n: list.length })}\n\n${lines.join("\n")}`)) return;
   $("bulk-remove").disabled = true;
   const result = await invoke("remove_lapsed_accounts").catch((err) => ({ removed: [], failed: [{ error: String(err) }] }));
@@ -1893,7 +1945,7 @@ function renderPins() {
     </div>`).join("") : `<div class="empty">${t("pinsNone")}</div>`;
   const choice = $("pin-account").value;
   $("pin-account").innerHTML = snapshot.accounts.map((a) =>
-    `<option value="${esc(a.provider)}|${esc(a.id)}">${a.provider === "claude" ? "Claude" : "Codex"} · ${esc(a.alias || a.email || t("unknownAccount"))}</option>`).join("");
+    `<option value="${esc(a.provider)}|${esc(a.id)}">${providerName(a.provider)} · ${esc(a.alias || a.email || t("unknownAccount"))}</option>`).join("");
   if (choice) $("pin-account").value = choice;
   $("pin-folder").placeholder = t("pinFolderPlaceholder");
   $("pin-save").disabled = !snapshot.accounts.length;

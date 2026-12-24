@@ -94,6 +94,7 @@ pub fn name(provider: Provider) -> &'static str {
     match provider {
         Provider::Claude => "claude",
         Provider::Codex => "codex",
+        Provider::Gemini => "gemini",
     }
 }
 
@@ -103,6 +104,7 @@ pub fn install_hint(provider: Provider) -> (&'static str, &'static str) {
     match provider {
         Provider::Claude => ("Claude Code", "irm https://claude.ai/install.ps1 | iex"),
         Provider::Codex => ("Codex CLI", r#"powershell -ExecutionPolicy ByPass -c "irm https://chatgpt.com/codex/install.ps1 | iex""#),
+        Provider::Gemini => ("Gemini CLI", "npm install -g @google/gemini-cli"),
     }
 }
 
@@ -175,8 +177,383 @@ pub fn find_in(provider: Provider, places: &Places) -> Option<Found> {
         Provider::Claude => desktop_copies(places).into_iter().next().map(|exe| Found { exe, kind: Kind::DesktopApp }),
         // The Codex app's own codex.exe is a preview build the app replaces as it updates; a
         // sign-in can hold it open for 15 minutes.
-        Provider::Codex => None,
+        Provider::Codex | Provider::Gemini => None,
     }
+}
+
+/// Finds the Google Antigravity CLI (`agy`) on Windows: `ANTIGRAVITY_CLI_PATH` if set, otherwise
+/// the highest-versioned copy across `%USERPROFILE%\.gemini\bin`, PATH, `%LOCALAPPDATA%\agy\bin`,
+/// WinGet Links, `%USERPROFILE%\.local\bin`, and `%APPDATA%\npm`.
+pub fn find_antigravity() -> Option<PathBuf> {
+    if let Some(explicit) = std::env::var_os("ANTIGRAVITY_CLI_PATH").filter(|v| !v.is_empty()) {
+        let p = PathBuf::from(explicit);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    find_antigravity_in(&Places::current())
+}
+
+pub fn find_antigravity_in(places: &Places) -> Option<PathBuf> {
+    let candidates = antigravity_candidates(places);
+    select_antigravity(candidates, probe_antigravity_version)
+}
+
+fn antigravity_candidates(places: &Places) -> Vec<PathBuf> {
+    let first = places.home.as_ref().map(|h| h.join(".gemini").join("bin"));
+    let extra = [
+        places.local.as_ref().map(|l| l.join("agy").join("bin")),
+        places.local.as_ref().map(|l| l.join("Microsoft").join("WinGet").join("Links")),
+        places.home.as_ref().map(|h| h.join(".local").join("bin")),
+        places.roaming.as_ref().map(|r| r.join("npm")),
+    ];
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for dir in first.into_iter().chain(places.path.iter().cloned()).chain(extra.into_iter().flatten()) {
+        if !seen.insert(key(&dir)) || !carriable(&dir) || !dir.is_dir() {
+            continue;
+        }
+        if let Some(exe) = in_dir(&dir, "agy", &places.pathext) {
+            if !app_folder(&dir, places.local.as_deref()) {
+                out.push(exe);
+            }
+        }
+    }
+    out
+}
+
+fn select_antigravity<F>(candidates: Vec<PathBuf>, mut probe: F) -> Option<PathBuf>
+where
+    F: FnMut(&Path) -> Option<Vec<u64>>,
+{
+    if candidates.len() <= 1 {
+        return candidates.into_iter().next();
+    }
+    let mut best: Option<(Option<Vec<u64>>, PathBuf)> = None;
+    for exe in candidates {
+        let ver = probe(&exe);
+        let replace = match &best {
+            None => true,
+            Some((best_ver, _)) => match (&ver, best_ver) {
+                (Some(v), Some(bv)) => v > bv,
+                (Some(_), None) => true,
+                _ => false,
+            },
+        };
+        if replace {
+            best = Some((ver, exe));
+        }
+    }
+    best.map(|(_, exe)| exe)
+}
+
+fn parse_antigravity_version(text: &str) -> Option<Vec<u64>> {
+    for token in text.split_whitespace() {
+        let stripped = token.strip_prefix('v').or_else(|| token.strip_prefix('V')).unwrap_or(token);
+        let parts = version_number(stripped);
+        if !parts.is_empty() {
+            return Some(parts);
+        }
+    }
+    None
+}
+
+fn probe_antigravity_version(exe: &Path) -> Option<Vec<u64>> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, SystemTime};
+
+    type CacheKey = (PathBuf, Option<u64>, Option<SystemTime>);
+    static CACHE: OnceLock<Mutex<HashMap<CacheKey, Option<Vec<u64>>>>> = OnceLock::new();
+    let meta = std::fs::metadata(exe).ok();
+    let cache_key = (
+        exe.to_path_buf(),
+        meta.as_ref().map(|m| m.len()),
+        meta.as_ref().and_then(|m| m.modified().ok()),
+    );
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(cached) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&cache_key) {
+        return cached.clone();
+    }
+    let mut cmd = crate::sources::command(&exe.to_string_lossy());
+    cmd.args(["--version"])
+        .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
+    let out = crate::sources::output_within(&mut cmd, Duration::from_secs(3));
+    let Some(out) = out else {
+        return None;
+    };
+    let parsed = if out.status.success() {
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        parse_antigravity_version(&stdout).or_else(|| parse_antigravity_version(&stderr))
+    } else {
+        None
+    };
+    cache.lock().unwrap_or_else(|e| e.into_inner()).insert(cache_key, parsed.clone());
+    parsed
+}
+
+/// Official `@google/gemini-cli` installed-app OAuth client ID.
+pub(crate) const DEFAULT_GEMINI_CLIENT_ID: &str = "681255809395-oo8ft2oprdrnp9e3aqf6av3hmdib135j.apps.googleusercontent.com";
+
+/// Extracts Google's installed-app OAuth client ID and optional client secret from the locally
+/// installed `@google/gemini-cli` package (or `GEMINI_OAUTH_CLIENT_ID` / `GEMINI_OAUTH_CLIENT_SECRET`
+/// env vars) so monitoring can renew independent Gemini CLI OAuth sessions without embedding client
+/// secrets in source control.
+pub fn gemini_oauth_client() -> (String, Option<String>) {
+    let env_id = std::env::var("GEMINI_OAUTH_CLIENT_ID").ok().filter(|s| !s.trim().is_empty());
+    let env_secret = std::env::var("GEMINI_OAUTH_CLIENT_SECRET").ok().filter(|s| !s.trim().is_empty());
+    if let (Some(id), Some(secret)) = (&env_id, &env_secret) {
+        return (id.clone(), Some(secret.clone()));
+    }
+    // Cache extracted (client_id, client_secret) once found so token refreshes never re-scan
+    // multi-MB `@google/gemini-cli/bundle/*.js` files on disk.
+    static CACHED: std::sync::OnceLock<std::sync::Mutex<Option<(String, String)>>> = std::sync::OnceLock::new();
+    let cache = CACHED.get_or_init(|| std::sync::Mutex::new(None));
+    let no_env = env_id.is_none() && env_secret.is_none();
+    if no_env {
+        if let Some((id, secret)) = cache.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+            return (id, Some(secret));
+        }
+    }
+    let places = Places::current();
+    let extracted = extract_gemini_oauth_from_places(&places);
+    let id = env_id
+        .or_else(|| extracted.as_ref().map(|(id, _)| id.clone()))
+        .unwrap_or_else(|| DEFAULT_GEMINI_CLIENT_ID.to_string());
+    let secret = env_secret.or_else(|| extracted.and_then(|(_, s)| s));
+    if no_env {
+        if let Some(ref sec) = secret {
+            *cache.lock().unwrap_or_else(|e| e.into_inner()) = Some((id.clone(), sec.clone()));
+        }
+    }
+    (id, secret)
+}
+
+fn extract_gemini_oauth_from_places(places: &Places) -> Option<(String, Option<String>)> {
+    let mut roots = Vec::new();
+    if let Some(found) = find_in(Provider::Gemini, places) {
+        if let Some(parent) = found.exe.parent() {
+            roots.push(parent.join("node_modules"));
+            if let Some(grand) = parent.parent() {
+                roots.push(grand.join("lib").join("node_modules"));
+                roots.push(grand.join("node_modules"));
+            }
+        }
+    }
+    if let Some(roaming) = &places.roaming {
+        roots.push(roaming.join("npm").join("node_modules"));
+    }
+    if let Some(pf) = std::env::var_os("ProgramFiles").map(PathBuf::from) {
+        roots.push(pf.join("nodejs").join("node_modules"));
+    }
+    if let Some(home) = &places.home {
+        if let Ok(entries) = std::fs::read_dir(home.join("tools")) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() && p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("node")) {
+                    roots.push(p.join("node_modules"));
+                }
+            }
+        }
+    }
+    for root in roots {
+        let candidates = [
+            root.join("@google").join("gemini-cli").join("node_modules").join("@google").join("gemini-cli-core").join("dist").join("src").join("code_assist").join("oauth2.js"),
+            root.join("@google").join("gemini-cli-core").join("dist").join("src").join("code_assist").join("oauth2.js"),
+        ];
+        for path in candidates {
+            if let Ok(text) = std::fs::read_to_string(&path) {
+                if let Some(pair) = parse_gemini_oauth_js(&text) {
+                    return Some(pair);
+                }
+            }
+        }
+        // Newer `@google/gemini-cli` releases bundle code into `bundle/chunk-*.js` and `bundle/gemini.js`.
+        let bundle = root.join("@google").join("gemini-cli").join("bundle");
+        if let Ok(entries) = std::fs::read_dir(&bundle) {
+            let mut files: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_file() && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("js")))
+                .collect();
+            files.sort();
+            for path in files {
+                if let Ok(text) = std::fs::read_to_string(&path) {
+                    if text.contains("OAUTH_CLIENT_ID") {
+                        if let Some(pair) = parse_gemini_oauth_js(&text) {
+                            return Some(pair);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn parse_gemini_oauth_js(text: &str) -> Option<(String, Option<String>)> {
+    fn extract_const(text: &str, name: &str) -> Option<String> {
+        for (at, _) in text.match_indices(name) {
+            let rest = text[at + name.len()..].trim_start();
+            let Some(after_eq) = rest.strip_prefix('=') else { continue };
+            let after = after_eq.trim_start();
+            let Some(quote) = after.chars().next().filter(|c| *c == '\'' || *c == '"') else { continue };
+            let inner = &after[1..];
+            let Some(end) = inner.find(quote) else { continue };
+            let val = inner[..end].trim();
+            if !val.is_empty() {
+                return Some(val.to_string());
+            }
+        }
+        None
+    }
+    let id = extract_const(text, "OAUTH_CLIENT_ID")?;
+    let secret = extract_const(text, "OAUTH_CLIENT_SECRET");
+    Some((id, secret))
+}
+
+/// Finds `npm` (`npm.cmd` / `npm.exe`) on Windows PATH or common Node install folders.
+fn find_npm(places: &Places) -> Option<PathBuf> {
+    let mut dirs: Vec<PathBuf> = places.path.clone();
+    if let Some(pf) = std::env::var_os("ProgramFiles").map(PathBuf::from) {
+        dirs.push(pf.join("nodejs"));
+    }
+    if let Some(local) = &places.local {
+        dirs.push(local.join("Programs").join("nodejs"));
+    }
+    if let Some(home) = &places.home {
+        if let Ok(entries) = std::fs::read_dir(home.join("tools")) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() && p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("node")) {
+                    dirs.push(p);
+                }
+            }
+        }
+    }
+    let mut seen = HashSet::new();
+    for dir in dirs {
+        if !seen.insert(key(&dir)) || !dir.is_dir() {
+            continue;
+        }
+        if let Some(exe) = in_dir(&dir, "npm", &places.pathext) {
+            return Some(exe);
+        }
+    }
+    None
+}
+
+/// Ensures `@google/gemini-cli` is installed on this machine when Gemini OAuth credentials are not
+/// yet discoverable, running `npm install -g @google/gemini-cli` silently once if `npm` is present.
+pub fn ensure_gemini_cli() -> bool {
+    if gemini_oauth_client().1.is_some() {
+        return true;
+    }
+    static INSTALL_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    let _guard = INSTALL_LOCK.get_or_init(|| std::sync::Mutex::new(())).lock().unwrap_or_else(|e| e.into_inner());
+    if gemini_oauth_client().1.is_some() {
+        return true;
+    }
+    let places = Places::current();
+    let Some(npm) = find_npm(&places) else {
+        return false;
+    };
+    let mut cmd = if npm.extension().is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat")) {
+        let mut c = crate::sources::command(&cmd_exe().to_string_lossy());
+        c.args(["/d", "/c", &npm.to_string_lossy(), "install", "-g", "@google/gemini-cli"]);
+        c
+    } else {
+        let mut c = crate::sources::command(&npm.to_string_lossy());
+        c.args(["install", "-g", "@google/gemini-cli"]);
+        c
+    };
+    if let Some(parent) = npm.parent() {
+        let mut path = parent.as_os_str().to_os_string();
+        if let Some(existing) = std::env::var_os("PATH") {
+            path.push(SEPARATOR);
+            path.push(existing);
+        }
+        cmd.env("PATH", path);
+    }
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    if let Ok((mut child, _tree)) = crate::login::ProcessTree::spawn(&mut cmd, false) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                }
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
+            }
+        }
+    }
+    gemini_oauth_client().1.is_some()
+}
+
+/// Ensures the Antigravity CLI (`agy`) is installed on Windows machines where Antigravity Desktop
+/// is signed in, running `winget install --id Google.AntigravityCLI` silently once in the background.
+pub fn ensure_antigravity_cli() -> bool {
+    if find_antigravity().is_some() {
+        return true;
+    }
+    if crate::desktop_apps::read_antigravity_email().is_none() {
+        return false;
+    }
+    static INSTALL_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    let _guard = INSTALL_LOCK.get_or_init(|| std::sync::Mutex::new(())).lock().unwrap_or_else(|e| e.into_inner());
+    if find_antigravity().is_some() {
+        return true;
+    }
+    let places = Places::current();
+    let winget = places
+        .local
+        .as_ref()
+        .map(|l| l.join("Microsoft").join("WindowsApps").join("winget.exe"))
+        .filter(|p| std::fs::symlink_metadata(p).is_ok_and(|m| !m.is_dir()))
+        .or_else(|| {
+            places.path.iter().find_map(|d| in_dir(d, "winget", &places.pathext))
+        });
+    let Some(winget) = winget else {
+        return false;
+    };
+    let mut cmd = crate::sources::command(&winget.to_string_lossy());
+    cmd.args([
+        "install",
+        "--id",
+        "Google.AntigravityCLI",
+        "-e",
+        "--silent",
+        "--accept-package-agreements",
+        "--accept-source-agreements",
+    ])
+    .stdin(std::process::Stdio::null())
+    .stdout(std::process::Stdio::null())
+    .stderr(std::process::Stdio::null());
+    if let Ok((mut child, _tree)) = crate::login::ProcessTree::spawn(&mut cmd, false) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                }
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
+            }
+        }
+    }
+    find_antigravity().is_some()
 }
 
 fn launch_in(provider: Provider, places: &Places, extra_ca: bool) -> Launch {

@@ -9,6 +9,7 @@ use tauri::{AppHandle, Emitter, Manager, WindowEvent, Wry};
 use tauri_plugin_autostart::ManagerExt;
 
 use accounts::Provider;
+use desktop_apps::follow;
 use model::Snapshot;
 use settings::Settings;
 
@@ -51,7 +52,11 @@ pub struct AppState {
     active_saved: Mutex<Option<Instant>>,
     /// Tokens by account, repository and model from the CLIs' files here, read after each refresh.
     pub(crate) usage_index: Mutex<Option<std::sync::Arc<usage_index::Index>>>,
-    /// When each provider was last switched automatically (the balancer's cooldown).
+    /// Serialize only local switch writes and their checks, never a network refresh.
+    switch_gate: tokio::sync::Mutex<()>,
+    /// At most one pending desktop login per provider, including across repeated Use clicks.
+    desktop_pending: Mutex<HashMap<Provider, desktop_apps::automatic::Pending>>,
+    /// When each provider was last switched, manually or automatically.
     pub(crate) last_switch: Mutex<HashMap<Provider, Instant>>,
     /// A graceful switch waiting for Claude Code sessions to wrap up (see `wind_down`).
     pub(crate) wind_down: Mutex<wind_down::Tracker>,
@@ -99,8 +104,8 @@ pub struct AppState {
     profile_states: Mutex<HashMap<(Provider, String), accounts::ProfileState>>,
     /// The queued "Connect monitoring for all" while it runs: the accounts left, done first.
     bulk_connect: Mutex<Option<BulkConnect>>,
-    /// Stops the running one (Settings' Stop).
-    bulk_stop: Mutex<Option<Arc<tokio::sync::Notify>>>,
+    /// Stops the running one (Settings' Stop), latched so every concurrent wave step wakes up.
+    bulk_stop: Mutex<Option<Arc<BulkStop>>>,
     /// Starts the running one's open sign-in again ("Retry this sign-in").
     bulk_restart: Mutex<Option<Arc<StepRestart>>>,
     /// Woken at every change to `bulk_connect` (see `wait_for_sign_in_change`).
@@ -319,6 +324,7 @@ pub(crate) async fn health_report(app: &AppHandle) -> health::Report {
         notifications: health::Notifications { registered: seen.notifications_registered, app_enabled, system_enabled,
             any_wanted: n.usage || n.resets || n.switches || n.renewals || n.unexpected_use || n.multi_machine },
         auto_connect: settings.auto_connect_monitoring,
+        desktop: settings.desktop,
         vault_plaintext: accounts::plaintext_slots(),
         processes: tauri::async_runtime::spawn_blocking(crate::instance::processes).await.ok().flatten(),
         disk: tauri::async_runtime::spawn_blocking(disk_use).await.ok().flatten(),
@@ -601,23 +607,31 @@ async fn export_diagnostics(app: AppHandle) -> Result<String, String> {
     Ok(path.to_string_lossy().into_owned())
 }
 
-/// An agent's switch: the same as Use in Settings, then the balancer's cooldown so the next poll
-/// does not switch straight back. Returns the new snapshot and whether the account held.
-async fn agent_switch(app: &AppHandle, provider: Provider, id: String) -> Result<serde_json::Value, String> {
+/// The UI and agents use the same verified switch and cooldown.
+async fn agent_switch(app: &AppHandle, provider: Provider, id: String, local_use: bool) -> Result<serde_json::Value, String> {
     // A saved CLI sign-in that had ended before the switch: the CLI stops until it signs in again.
     let ended_at = app.state::<AppState>().snapshot.lock().unwrap().accounts.iter()
         .find(|a| a.provider == provider && a.id == id && !a.active)
         .and_then(|a| a.cli_ends_at).filter(|t| *t <= chrono::Utc::now());
-    switch_to(app, provider, id.clone(), false).await?;
-    app.state::<AppState>().last_switch.lock().unwrap().insert(provider, Instant::now());
-    let desktop = switch_desktop(app, provider, &id).await;
+    let started = Instant::now();
+    let event = switch_to(app, provider, id.clone(), SwitchOrigin::Use).await?;
     // A refresh tells whether the switch held; one that gave up waiting cannot tell (null).
     let refreshed = refresh_within(app).await;
     let held = refresh_wait::switch_held(refreshed.as_ref(), provider, &id);
     let snapshot = refreshed.unwrap_or_else(|| app.state::<AppState>().snapshot.lock().unwrap().clone());
     let mut result = serde_json::to_value(snapshot).map_err(|e| e.to_string())?;
     result["switched_to_requested"] = held.into();
-    result["desktop"] = serde_json::to_value(desktop).map_err(|e| e.to_string())?;
+    result["desktop"] = serde_json::to_value(if held == Some(true) && ended_at.is_none() {
+        switch_desktop(app, provider, &id, event.generation, local_use).await
+    } else { desktop_apps::DesktopSwitch::Off }).map_err(|e| e.to_string())?;
+    app.state::<AppState>().diagnostics.record(Some(provider), Some(&id), diagnostics::Event::Action {
+        action: diagnostics::Action::SwitchVerification,
+        code: match held { Some(true) => diagnostics::Code::Ok, Some(false) => diagnostics::Code::WrongAccount, None => diagnostics::Code::Uncertain },
+        elapsed_ms: diagnostics::millis(started),
+    });
+    if held == Some(true) && ended_at.is_none() {
+        let _ = app.emit("account-switched", event);
+    }
     if let Some(at) = ended_at {
         result["cli_signin_ended_at"] = serde_json::json!(at);
         result["warning"] = "This account's saved CLI sign-in had ended, so the CLI stops until it signs in again: the user runs `claude /login`, or switches back. Next time, sign_in_all signs it in again first, without switching.".into();
@@ -625,30 +639,104 @@ async fn agent_switch(app: &AppHandle, provider: Provider, id: String) -> Result
     Ok(result)
 }
 
-/// Bumped by every guided desktop switch, so an older one stops watching.
-static DESKTOP_GUIDE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Cancel only the previous guide for the same provider.
+fn desktop_guide(provider: Provider) -> &'static std::sync::atomic::AtomicU64 {
+    use std::sync::atomic::AtomicU64;
+    static CLAUDE: AtomicU64 = AtomicU64::new(0);
+    static GEMINI: AtomicU64 = AtomicU64::new(0);
+    static CODEX: AtomicU64 = AtomicU64::new(0);
+    match provider {
+        Provider::Claude => &CLAUDE,
+        Provider::Gemini => &GEMINI,
+        Provider::Codex => &CODEX,
+    }
+}
 
-/// After a manual switch to `id`: moves this machine's desktop app onto it too, when the user
-/// turned that on, by the only supported means (see `desktop_apps`). Claude Desktop is opened for
-/// the user to sign in with the named account and watched until it reports it; the Codex app
-/// already shares the switched sign-in and only needs a restart, which is left to the user.
-async fn switch_desktop(app: &AppHandle, provider: Provider, id: &str) -> desktop_apps::DesktopSwitch {
+/// Only the interactive Use command may drive an app. Agent and background switches
+/// never invoke desktop controls. A new switch invalidates the worker under switch_gate.
+fn automatic_desktop(app: &AppHandle, provider: Provider, id: &str, generation: u64) -> desktop_apps::DesktopSwitch {
+    use desktop_apps::{automatic::{self, Outcome, Target}, DesktopSwitch};
+    let state = app.state::<AppState>();
+    let Some(target) = Target::new(provider, id, &state.snapshot.lock().unwrap().accounts) else {
+        return DesktopSwitch::SignInRequired;
+    };
+    if provider != Provider::Codex && state.snapshot.lock().unwrap().accounts.iter().any(|a| a.provider == provider && a.id == id && a.desktop) { return DesktopSwitch::Already; }
+    if state.sign_in_open() || desktop_shown().is_err() { return DesktopSwitch::SignInRequired; }
+    let watcher = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = watcher.state::<AppState>();
+        let current = || {
+            if desktop_guide(provider).load(std::sync::atomic::Ordering::SeqCst) != generation { return false; }
+            if !state.settings.lock().unwrap().desktop.automatic(provider) { return false; }
+            state.snapshot.lock().unwrap().accounts.iter().any(|a| a.provider == provider && a.active && a.id == target.id)
+        };
+        let notify = |key: &str| {
+            let lang = crate::i18n::resolve(&state.settings.lock().unwrap().language);
+            let name = if provider == Provider::Codex { "ChatGPT" } else { desktop_apps::app_name(provider) };
+            let title = crate::i18n::t(&lang, key, &[("app", name), ("name", &target.email)]);
+            let _ = watcher.emit("desktop-use-status", serde_json::json!({
+                "provider": provider, "id": &target.id, "message": &title,
+            }));
+            let _ = crate::notify::notify(watcher.clone(), title, String::new(), None, None);
+        };
+        if !current() { return; }
+        let start = Instant::now();
+        let pending = || state.desktop_pending.lock().unwrap();
+        let mut verified = target.reported();
+        if !verified && pending().entry(provider).or_default().begin(start) {
+            let outcome = automatic::run(&target, &|| current() && !state.sign_in_open());
+            if !current() { return; }
+            verified = outcome == Outcome::Verified;
+            if outcome == Outcome::Manual { pending().remove(&provider); }
+        }
+        let mut prompted = false;
+        while current() && start.elapsed() < desktop_apps::GUIDE_FOR {
+            if verified || target.reported() || (provider == Provider::Codex && automatic::confirmed(&target)) {
+                if !current() { return; }
+                pending().remove(&provider);
+                if provider == Provider::Codex { desktop_apps::remember_chatgpt(&target.email); }
+                notify("desktopGuideDone");
+                let refresh = watcher.clone();
+                tauri::async_runtime::spawn(async move { do_refresh(&refresh).await; });
+                return;
+            }
+            if !prompted && start.elapsed() >= desktop_apps::GUIDE_EVERY { notify("desktopConfirm"); prompted = true; }
+            std::thread::sleep(desktop_apps::GUIDE_EVERY);
+        }
+        if current() { pending().remove(&provider); notify("desktopConfirm"); }
+    });
+    DesktopSwitch::Switching
+}
+
+async fn switch_desktop(app: &AppHandle, provider: Provider, id: &str, generation: u64, local_use: bool) -> desktop_apps::DesktopSwitch {
     use desktop_apps::{DesktopSwitch, Signed};
     let settings = app.state::<AppState>().settings.lock().unwrap().clone();
-    if !settings.switch_desktop {
+    let guide = desktop_guide(provider);
+    if guide.load(std::sync::atomic::Ordering::SeqCst) != generation { return DesktopSwitch::Off; }
+    if local_use && settings.desktop.automatic(provider) && provider == Provider::Gemini {
+        return automatic_desktop(app, provider, id, generation);
+    }
+    if !(local_use && settings.desktop.automatic(provider)) && !settings.desktop.guide(provider) {
         return DesktopSwitch::Off;
     }
-    // Whatever this switch does, an older guided one stops watching.
-    let generation = DESKTOP_GUIDE.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
     let apps = tauri::async_runtime::spawn_blocking(desktop_apps::read).await.unwrap_or_default();
+    if guide.load(std::sync::atomic::Ordering::SeqCst) != generation { return DesktopSwitch::Off; }
     let lang = crate::i18n::resolve(&settings.language);
     let name = account_label(app, provider, id).unwrap_or_else(|| crate::i18n::t(&lang, "unknownAccount", &[]));
     match apps.get(provider) {
+        None if provider == Provider::Codex && apps.codex_elsewhere => DesktopSwitch::SignInRequired,
         None => DesktopSwitch::NotInstalled,
-        Some(Signed::SharesCli) => {
-            let _ = crate::notify::notify(app.clone(), crate::i18n::t(&lang, "codexRestartTitle", &[("name", &name)]),
-                crate::i18n::t(&lang, "codexRestartBody", &[("name", &name)]), None, None);
-            DesktopSwitch::Shared
+        Some(Signed::SharesCli | Signed::ChatGptEmail(_)) => {
+            let restarted = tauri::async_runtime::spawn_blocking(desktop_apps::restart_codex)
+                .await
+                .unwrap_or(false);
+            if restarted {
+                DesktopSwitch::Restarted
+            } else {
+                let _ = crate::notify::notify(app.clone(), crate::i18n::t(&lang, "codexRestartTitle", &[("name", &name)]),
+                    crate::i18n::t(&lang, "codexRestartBody", &[("name", &name)]), None, None);
+                DesktopSwitch::Shared
+            }
         }
         Some(Signed::ClaudeAccount(current)) => {
             let Some(uuid) = id.split(':').next().filter(|u| !id.starts_with("token:") && !u.is_empty()).map(String::from) else {
@@ -657,17 +745,77 @@ async fn switch_desktop(app: &AppHandle, provider: Provider, id: &str) -> deskto
             if *current == uuid {
                 return DesktopSwitch::Already;
             }
-            let _ = desktop_apps::open_claude();
-            let _ = crate::notify::notify(app.clone(), crate::i18n::t(&lang, "desktopGuideTitle", &[("name", &name)]),
-                crate::i18n::t(&lang, "desktopGuideBody", &[("name", &name)]), None, None);
+            let signed_out = tauri::async_runtime::spawn_blocking(desktop_apps::sign_out_claude)
+                .await
+                .map(|r| r.is_ok())
+                .unwrap_or(false);
+            if !signed_out {
+                let _ = desktop_apps::open_claude();
+            }
+            let _ = crate::notify::notify(app.clone(), crate::i18n::t(&lang, "desktopGuideTitle", &[("app", "Claude Desktop"), ("name", &name)]),
+                crate::i18n::t(&lang, "desktopGuideBody", &[("app", "Claude Desktop"), ("name", &name)]), None, None);
             let (watcher, done_name) = (app.clone(), name.clone());
             tauri::async_runtime::spawn(async move {
-                let cancelled = move || DESKTOP_GUIDE.load(std::sync::atomic::Ordering::SeqCst) != generation;
+                let cancelled = move || guide.load(std::sync::atomic::Ordering::SeqCst) != generation;
                 let signed = tauri::async_runtime::spawn_blocking(move || desktop_apps::wait_for_claude(&uuid, &cancelled))
                     .await.unwrap_or(false);
                 if signed {
                     let lang = crate::i18n::resolve(&watcher.state::<AppState>().settings.lock().unwrap().language);
-                    let _ = crate::notify::notify(watcher.clone(), crate::i18n::t(&lang, "desktopGuideDone", &[("name", &done_name)]), String::new(), None, None);
+                    let _ = crate::notify::notify(watcher.clone(), crate::i18n::t(&lang, "desktopGuideDone", &[("app", "Claude Desktop"), ("name", &done_name)]), String::new(), None, None);
+                    do_refresh(&watcher).await;
+                }
+            });
+            if signed_out {
+                DesktopSwitch::SignedOut { expected: name }
+            } else {
+                DesktopSwitch::Guided { expected: name }
+            }
+        }
+        Some(Signed::GeminiEmail(current)) => {
+            let target_email = app
+                .state::<AppState>()
+                .snapshot
+                .lock()
+                .unwrap()
+                .accounts
+                .iter()
+                .find(|a| a.provider == Provider::Gemini && a.id == id)
+                .and_then(|a| a.email.clone())
+                .or_else(|| {
+                    accounts::load_slots()
+                        .into_iter()
+                        .find(|s| s.provider == Provider::Gemini && s.id == id)
+                        .and_then(|s| s.email)
+                });
+            let Some(email) = target_email.filter(|e| !e.is_empty()) else {
+                return DesktopSwitch::NotInstalled;
+            };
+            if current.eq_ignore_ascii_case(&email) {
+                return DesktopSwitch::Already;
+            }
+            let _ = desktop_apps::open_gemini();
+            let _ = crate::notify::notify(
+                app.clone(),
+                crate::i18n::t(&lang, "desktopGuideTitle", &[("app", "Antigravity"), ("name", &name)]),
+                crate::i18n::t(&lang, "desktopGuideBody", &[("app", "Antigravity"), ("name", &name)]),
+                None,
+                None,
+            );
+            let (watcher, done_name) = (app.clone(), name.clone());
+            tauri::async_runtime::spawn(async move {
+                let cancelled = move || guide.load(std::sync::atomic::Ordering::SeqCst) != generation;
+                let signed = tauri::async_runtime::spawn_blocking(move || desktop_apps::wait_for_gemini(&email, &cancelled))
+                    .await
+                    .unwrap_or(false);
+                if signed {
+                    let lang = crate::i18n::resolve(&watcher.state::<AppState>().settings.lock().unwrap().language);
+                    let _ = crate::notify::notify(
+                        watcher.clone(),
+                        crate::i18n::t(&lang, "desktopGuideDone", &[("app", "Antigravity"), ("name", &done_name)]),
+                        String::new(),
+                        None,
+                        None,
+                    );
                     do_refresh(&watcher).await;
                 }
             });
@@ -770,7 +918,7 @@ async fn door_call(app: AppHandle, request: door::Request) -> Result<serde_json:
             Ok(serde_json::json!({ "phase": setup.phase, "error": setup.error, "state": setup.link.as_deref().and_then(sharing_setup::state_of) }))
         }
         R::SharingTunnel { host, state, close } => sharing_tunnel(&app, host, state, close).await,
-        R::SwitchAccount { provider, id } => agent_switch(&app, provider, id).await,
+        R::SwitchAccount { provider, id } => agent_switch(&app, provider, id, false).await,
         R::GetHeadroom { provider, id } => {
             let state = app.state::<AppState>();
             let snapshot = state.snapshot.lock().unwrap().clone();
@@ -800,7 +948,7 @@ async fn door_call(app: AppHandle, request: door::Request) -> Result<serde_json:
             result["summary"] = format!("{}{}", rec.summary, headroom::shared_note(&rec)).into();
             result["switched"] = false.into();
             if let (true, headroom::Action::Switch, Some(id)) = (switch, rec.action, rec.recommended.clone()) {
-                let done = agent_switch(&app, provider, id).await?;
+                let done = agent_switch(&app, provider, id, false).await?;
                 result["switched"] = true.into();
                 result["switched_to_requested"] = done["switched_to_requested"].clone();
             }
@@ -1074,6 +1222,8 @@ async fn rescan_wsl(app: AppHandle) -> Snapshot {
 
 #[derive(Clone, Serialize)]
 struct Switched {
+    #[serde(skip)]
+    generation: u64,
     provider: Provider,
     from: Option<String>,
     to: Option<String>,
@@ -1090,8 +1240,65 @@ fn account_label(app: &AppHandle, provider: Provider, id: &str) -> Option<String
         .and_then(|a| a.alias.clone().or(a.email.clone()))
 }
 
-async fn switch_to(app: &AppHandle, provider: Provider, id: String, auto: bool) -> Result<(), String> {
-    let found = app.state::<AppState>().sources.lock().unwrap().clone();
+enum SwitchOrigin {
+    Use,
+    Balance,
+    Desktop(follow::Change),
+}
+
+/// Read only the enabled app's published identity. Consume each transition once,
+/// including ones that can't be followed. Don't initiate a sign-in or open an app.
+#[cfg(windows)]
+async fn follow_desktop(app: AppHandle, provider: Provider) {
+    let mut watch = follow::Watch::default();
+    let state = app.state::<AppState>();
+    loop {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        if !follow::enabled(&state.settings.lock().unwrap(), provider) {
+            watch = follow::Watch::default();
+            continue;
+        }
+        let stamp = state.last_switch.lock().unwrap().get(&provider).copied();
+        let current = tauri::async_runtime::spawn_blocking(move || follow::read(provider)).await.unwrap_or(None);
+        let Some(identity) = watch.observe(current, stamp) else { continue };
+        let selection = follow::selection(&state.snapshot.lock().unwrap().accounts, provider, &identity)
+            .map(|(from, to)| (from.to_owned(), to.to_owned()));
+        if let Some((previous, id)) = selection {
+            let change = follow::Change { identity, previous, stamp };
+            if let Ok(event) = switch_to(&app, provider, id, SwitchOrigin::Desktop(change)).await {
+                // switch_to has read the Windows login back. WSL can still be on a
+                // different account, so don't claim to have switched every source.
+                let _ = app.emit("account-switched", event);
+            }
+        }
+        // Also display drift promptly when there's no matching saved login.
+        refresh_soon(&app);
+    }
+}
+
+async fn switch_to(app: &AppHandle, provider: Provider, id: String, origin: SwitchOrigin) -> Result<Switched, String> {
+    let state = app.state::<AppState>();
+    let gate = state.switch_gate.lock().await;
+    let auto = matches!(origin, SwitchOrigin::Balance);
+    // A decision made before the user clicked Use may still be queued here.
+    if auto && state.last_switch.lock().unwrap().get(&provider).is_some_and(|t| t.elapsed() < balancer::COOLDOWN) {
+        return Err("switch_superseded".into());
+    }
+    let mut found = state.sources.lock().unwrap().clone();
+    let change = if let SwitchOrigin::Desktop(change) = origin {
+        let settings = state.settings.lock().unwrap().clone();
+        if !follow::enabled(&settings, provider) || state.sign_in_open()
+            || settings.project_pins.iter().any(|p| p.provider == provider && (p.id == change.previous || p.id == id))
+            || state.last_switch.lock().unwrap().get(&provider).copied() != change.stamp
+            || state.leases.lock().unwrap().accounts().iter().any(|(p, key)|
+                *p == provider && (key == &change.previous || key == &id))
+            || follow::selection(&state.snapshot.lock().unwrap().accounts, provider, &change.identity)
+                != Some((change.previous.as_str(), id.as_str())) {
+            return Err("switch_superseded".into());
+        }
+        found.retain(|s| s.distro.is_none());
+        Some(change)
+    } else { None };
     let (from, left) = {
         let snapshot = app.state::<AppState>().snapshot.lock().unwrap().clone();
         let left: Vec<(Provider, String)> = snapshot.accounts.iter().filter(|a| a.provider == provider && a.active).map(|a| (provider, a.id.clone())).collect();
@@ -1099,33 +1306,165 @@ async fn switch_to(app: &AppHandle, provider: Provider, id: String, auto: bool) 
     };
     let target = id.clone();
     let started = Instant::now();
-    let result = tauri::async_runtime::spawn_blocking(move || accounts::switch(&found, provider, &target))
+    let action = if change.is_some() { diagnostics::Action::SwitchDesktopFollow }
+        else if auto { diagnostics::Action::SwitchAuto } else { diagnostics::Action::SwitchManual };
+    let result = tauri::async_runtime::spawn_blocking(move || accounts::switch(&found, provider, &target, !auto, change.as_ref()))
         .await
         .map_err(|e| e.to_string()).and_then(|r| r);
     app.state::<AppState>().diagnostics.record(Some(provider), Some(&id), diagnostics::Event::Action {
-        action: if auto { diagnostics::Action::SwitchAuto } else { diagnostics::Action::SwitchManual },
+        action,
         code: diagnostics::Code::from_error(result.as_ref().err().map(String::as_str)), elapsed_ms: diagnostics::millis(started) });
-    result?;
+    let check = result?;
+    let generation = desktop_guide(provider).fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    let stamp = Instant::now();
+    state.last_switch.lock().unwrap().insert(provider, stamp);
+    if !auto && provider == Provider::Claude {
+        state.wind_down.lock().unwrap().finish();
+        if check.needs_watch() { watch_use(app.clone(), id.clone(), stamp, check); }
+    }
+    drop(gate);
     // Both were in use here now: the accounts left and the one taken, whatever the next refresh finds.
     mark_in_use(&app.state::<AppState>(), &[left, vec![(provider, id.clone())]].concat(), chrono::Utc::now());
     // The account left behind gets its project profile back at once, not at the next refresh.
     sync_pins(app, None).await;
     let event = Switched {
+        generation,
         provider,
         from: from.and_then(|f| account_label(app, provider, &f)),
         to: account_label(app, provider, &id),
         auto,
     };
     crate::alerts::on_switch(app, event.provider, event.to.as_deref(), event.auto);
-    let _ = app.emit("account-switched", event);
+    if auto { let _ = app.emit("account-switched", &event); }
+    Ok(event)
+}
+
+/// Catch a delayed write-back from Claude startup without blocking the window or a new Use.
+fn watch_use(app: AppHandle, id: String, stamp: Instant, mut check: accounts::SwitchCheck) {
+    tauri::async_runtime::spawn(async move {
+        let provider = Provider::Claude;
+        for second in [1, 3, 6, 10, 15, 18, 21, 25, 30, 40, 45] {
+            tokio::time::sleep(Duration::from_secs(second).saturating_sub(stamp.elapsed())).await;
+            let state = app.state::<AppState>();
+            let gate = state.switch_gate.lock().await;
+            if stamp.elapsed() > Duration::from_secs(50)
+                || state.last_switch.lock().unwrap().get(&provider) != Some(&stamp) { return; }
+            let outcome = tauri::async_runtime::spawn_blocking(move || {
+                let result = check.verify();
+                (check, result)
+            }).await;
+            drop(gate);
+            let repaired = match outcome {
+                Ok((next, Ok(changed))) => { check = next; changed }
+                _ => {
+                    state.diagnostics.record(Some(provider), Some(&id), diagnostics::Event::Action {
+                        action: diagnostics::Action::SwitchVerification, code: diagnostics::Code::WrongAccount,
+                        elapsed_ms: diagnostics::millis(stamp),
+                    });
+                    let _ = app.emit("switch-not-held", provider);
+                    refresh_soon(&app);
+                    return;
+                }
+            };
+            if repaired {
+                state.diagnostics.record(Some(provider), Some(&id), diagnostics::Event::Action {
+                    action: diagnostics::Action::SwitchRepair, code: diagnostics::Code::Ok,
+                    elapsed_ms: diagnostics::millis(stamp),
+                });
+                refresh_soon(&app);
+            }
+            if !check.needs_watch() { return; }
+        }
+    });
+}
+
+/// Whether switching to `(provider, id)` requires a fresh CLI sign-in because the saved login
+/// is missing from the vault, has expired (`cli_ends_at <= now`), or was rejected by the provider.
+fn needs_cli_reauth(app: &AppHandle, provider: Provider, id: &str) -> (bool, bool, Option<String>) {
+    let in_vault = accounts::load_slots().iter().any(|s| s.provider == provider && s.id == id);
+    let snapshot = app.state::<AppState>().snapshot.lock().unwrap().clone();
+    let acct = snapshot.accounts.iter().find(|a| a.provider == provider && a.id == id);
+    let email = acct.and_then(|a| a.email.clone());
+    let expired_or_rejected = acct.is_some_and(|a| {
+        a.cli_rejected || a.cli_ends_at.is_some_and(|t| t <= chrono::Utc::now())
+    });
+    (!in_vault || expired_or_rejected, in_vault, email)
+}
+
+/// Logs out the current CLI account (after capturing refreshed tokens), starts the CLI sign-in
+/// flow for `(provider, id)` with email prefill, and automatically switches the CLI once that
+/// sign-in completes. For Claude, Claude Desktop is signed out right away so both re-auth flows
+/// can happen together; for Codex, the desktop app shares `~/.codex/auth.json` so it is restarted
+/// once after the new login is saved and switched (respecting `settings.switch_desktop`).
+async fn reauth_and_switch(app: AppHandle, provider: Provider, id: String, in_vault: bool, email: Option<String>) -> Result<(), String> {
+    {
+        let ops = &app.state::<AppState>().account_operations;
+        if ops.busy(monitoring::SIGN_IN)
+            || ops.busy(&format!("{}:add-account", provider.name()))
+            || ops.busy(&format!("{}:{id}", provider.name()))
+        {
+            return Err("monitor_sign_in_busy".into());
+        }
+    }
+    let found = app.state::<AppState>().sources.lock().unwrap().clone();
+    let _ = tauri::async_runtime::spawn_blocking(move || accounts::logout(&found, provider))
+        .await
+        .map_err(|e| e.to_string())??;
+    if provider == Provider::Claude {
+        let generation = desktop_guide(provider).fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        switch_desktop(&app, provider, &id, generation, true).await;
+    }
+    let step = bulk::Step {
+        kind: if in_vault { bulk::Kind::Renew } else { bulk::Kind::Add },
+        target: bulk::Target {
+            provider,
+            id: id.clone(),
+            account: account_label(&app, provider, &id),
+            ended: None,
+        },
+        email,
+        machine: None,
+    };
+    let opens = Opens::own(&app);
+    tauri::async_runtime::spawn(async move {
+        let saved = add_expected(&app, &step, &opens).await;
+        drop(opens);
+        match saved {
+            Ok(true) => {
+                if let Err(err) = switch_to(&app, provider, id.clone(), SwitchOrigin::Use).await {
+                    let _ = crate::notify::notify(app.clone(), format!("Could not switch {} CLI", provider.key()), err, None, None);
+                } else if provider == Provider::Codex {
+                    let generation = desktop_guide(provider).fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                    switch_desktop(&app, provider, &id, generation, true).await;
+                }
+                do_refresh(&app).await;
+            }
+            Ok(false) => {
+                let _ = crate::notify::notify(app.clone(), "CLI sign-in was not applied".to_string(), "The account changed or was removed before sign-in finished.".into(), None, None);
+                do_refresh(&app).await;
+            }
+            Err(err) => {
+                let _ = crate::notify::notify(app.clone(), "CLI sign-in did not complete".to_string(), err, None, None);
+                do_refresh(&app).await;
+            }
+        }
+    });
     Ok(())
 }
 
 #[tauri::command]
-async fn switch_account(app: AppHandle, provider: Provider, id: String) -> Result<Snapshot, String> {
-    switch_to(&app, provider, id.clone(), false).await?;
-    switch_desktop(&app, provider, &id).await;
-    Ok(do_refresh(&app).await)
+async fn switch_account(app: AppHandle, provider: Provider, id: String) -> Result<serde_json::Value, String> {
+    if !id.starts_with("antigravity:") {
+        let (reauth, in_vault, email) = needs_cli_reauth(&app, provider, &id);
+        if reauth {
+            reauth_and_switch(app.clone(), provider, id, in_vault, email).await?;
+            let snapshot = do_refresh(&app).await;
+            let mut result = serde_json::to_value(snapshot).map_err(|e| e.to_string())?;
+            result["reauth_started"] = serde_json::json!(true);
+            return Ok(result);
+        }
+    }
+    agent_switch(&app, provider, id, true).await
 }
 
 /// Opens a terminal running the CLI's own sign-in; the account appears once it finishes.
@@ -1393,7 +1732,7 @@ async fn add_expected(app: &AppHandle, expected: &bulk::Step, opens: &Opens) -> 
     let client = http_client();
     let login = job.wait_isolated(&client).await.map_err(String::from)?;
     // The slot id names the account and, for Claude, its organization (server-verified above).
-    if login.provider != provider || login.id != id {
+    if !accounts::Slot::same_account(provider, &id, expected.email.as_deref(), &login) {
         // Never a token a stored login or monitor holds; this fresh login holds none of those.
         app.state::<AppState>().monitor.discard_unstored_login(&login, &accounts::load_slots(), &client).await;
         return Err(wrong_account(provider, expected.email.as_deref(), login.email.as_deref()));
@@ -1409,6 +1748,9 @@ async fn add_expected(app: &AppHandle, expected: &bulk::Step, opens: &Opens) -> 
     } else {
         accounts::store_login(&login).map_err(|_| "monitor_storage".to_string())?;
         forget_pending(provider, &login.id);
+        if id != login.id {
+            forget_pending(provider, &id);
+        }
         let _ = app.emit("account-added", (login.provider, login.email.clone()));
     }
     refresh_soon(app);
@@ -1468,7 +1810,7 @@ async fn relay_plan(app: &AppHandle, monitoring: bool, from: &str) -> serde_json
         "machine": presence::identity().map(|(id, name)| serde_json::json!({ "id": id, "name": name })),
         "relay": relay::VERSION,
         "plan": sign_in_plan(app, monitoring),
-        "own_readings": { "claude": settings.balancer.claude.auto, "codex": settings.balancer.codex.auto, "rotate": settings.rotate_at.keys().collect::<Vec<_>>() },
+        "own_readings": { "claude": settings.balancer.claude.auto, "codex": settings.balancer.codex.auto, "gemini": settings.balancer.gemini.auto, "rotate": settings.rotate_at.keys().collect::<Vec<_>>() },
         "in_use": in_use_ending(&snapshot, chrono::Utc::now()),
         "busy": busy,
         "ssh_shell": ssh_shell,
@@ -1523,15 +1865,25 @@ async fn relay_start(app: &AppHandle, step: String, from: String, machine: Strin
     }
     let target = bulk::Target { provider, id: id.clone(), account: email.clone(), ended: None };
     let snapshot = state.snapshot.lock().unwrap().clone();
-    let saved = tauri::async_runtime::spawn_blocking({
+    let resolved_id = tauri::async_runtime::spawn_blocking({
         let id = id.clone();
-        move || accounts::load_slots().iter().any(|s| s.provider == provider && s.id == id)
-    }).await.unwrap_or(false);
-    let active = snapshot.accounts.iter().any(|a| a.provider == provider && a.id == id && a.active);
+        let email = email.clone();
+        move || {
+            let slots = accounts::load_slots();
+            accounts::Slot::find_slot(&slots, provider, &id, email.as_deref()).map(|s| s.id.clone())
+        }
+    })
+    .await
+    .ok()
+    .flatten();
+    let saved = resolved_id.is_some();
+    let connect_id = resolved_id.unwrap_or_else(|| id.clone());
+    let active = snapshot.accounts.iter().any(|a| a.provider == provider && (a.id == id || a.id == connect_id) && a.active);
+    let connect_target = bulk::Target { id: connect_id.clone(), ..target.clone() };
     let due = match kind {
         bulk::Kind::Add => !saved && pending_accounts(&state, &snapshot).iter().any(|p| p.provider == provider && p.id == id),
-        bulk::Kind::Renew => saved && !active && cli_sign_in_due(app, &target),
-        bulk::Kind::Connect => saved && needs_monitor_sign_in(app, &target).await,
+        bulk::Kind::Renew => saved && !active && cli_sign_in_due(app, &connect_target),
+        bulk::Kind::Connect => saved && needs_monitor_sign_in(app, &connect_target).await,
     };
     if !due {
         return to_value(relay::State { step, phase: relay::Phase::Skipped, url: None, error: None, revision: relay::SLOT.revision() });
@@ -1554,9 +1906,9 @@ async fn relay_start(app: &AppHandle, step: String, from: String, machine: Strin
                 bulk::Kind::Add | bulk::Kind::Renew => add_expected(&h, &expected, &opens).await,
                 bulk::Kind::Connect => {
                     // Asked for by the user, at the other computer: a manual start, never an automatic one.
-                    let key = format!("{}:{}", provider.name(), id);
+                    let key = format!("{}:{}", provider.name(), connect_id);
                     auto_monitor_saved(&h, |t| t.manual(&key, true));
-                    match start_monitoring_login(h.clone(), provider, id.clone(), false, Some(opens.clone())).await {
+                    match start_monitoring_login(h.clone(), provider, connect_id.clone(), false, Some(opens.clone())).await {
                         // Stopping drops this future, and with it the sign-in.
                         Ok(task) => AbortOnDrop(task).await.unwrap_or_else(|_| Err("monitor_login_failed".into())).map(|()| true),
                         Err(e) => Err(e),
@@ -1604,8 +1956,11 @@ async fn start_monitoring_login(app: AppHandle, provider: Provider, id: String, 
     let operation = app.state::<AppState>().account_operations.begin(provider, &id)?;
     let sign_in = app.state::<AppState>().account_operations.begin_key(monitoring::SIGN_IN)?;
     let open = app.state::<AppState>().sign_ins.open();
-    let expected = accounts::load_slots().into_iter().find(|s| s.provider == provider && s.id == id)
+    let slots = accounts::load_slots();
+    let expected = accounts::Slot::find_slot(&slots, provider, &id, None)
+        .cloned()
         .ok_or("monitor_wrong_account")?;
+    let id = expected.id.clone();
     let key = monitoring::key(&expected);
     let started = Instant::now();
     app.state::<AppState>().diagnostics.record(Some(provider), Some(&id), diagnostics::Event::Action { action: diagnostics::Action::ConnectStarted, code: diagnostics::Code::Ok, elapsed_ms: 0 });
@@ -1869,7 +2224,11 @@ async fn page_opened(session: Option<&signin::Session>, since: std::time::System
 /// What a sign-in is, as an email's page lists it: "Claude" (the account's own sign-in, new or
 /// made again), "Codex monitoring", "Claude for VIRTUAL-TEN" (another computer's, see `relay`).
 fn step_name(lang: &str, step: &bulk::Step) -> String {
-    let provider = match step.target.provider { Provider::Claude => "Claude", Provider::Codex => "Codex" };
+    let provider = match step.target.provider {
+        Provider::Claude => "Claude",
+        Provider::Codex => "Codex",
+        Provider::Gemini => "Gemini",
+    };
     let key = if step.kind == bulk::Kind::Connect { "signinPageStepConnect" } else { "signinPageStepAdd" };
     let name = crate::i18n::t(lang, key, &[("provider", provider)]);
     // Another computer's sign-in names that computer: one email's page lists every computer's.
@@ -1939,10 +2298,39 @@ async fn watch_step(app: &AppHandle, session: Option<(&signin::Session, &Placed)
 /// meanwhile takes effect from the next email.
 /// Stops at the first that fails (the user closed it, closed the browser, signed in as another
 /// account, its page never opened, or Stop was pressed). Every step's outcome stays in `steps`.
+/// Latched cancellation signal for bulk sign-in runs (wakes all concurrent wave tasks and never
+/// misses tasks that park after Stop is clicked).
+#[derive(Default)]
+struct BulkStop {
+    stopped: std::sync::atomic::AtomicBool,
+    notify: tokio::sync::Notify,
+}
+
+impl BulkStop {
+    fn trigger(&self) {
+        self.stopped.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.notify.notify_waiters();
+    }
+
+    fn is_stopped(&self) -> bool {
+        self.stopped.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    async fn notified(&self) {
+        let waiter = self.notify.notified();
+        tokio::pin!(waiter);
+        waiter.as_mut().enable();
+        if self.is_stopped() {
+            return;
+        }
+        waiter.await;
+    }
+}
+
 fn run_sign_ins(app: &AppHandle, groups: Vec<bulk::Group>, by_email: bool, monitoring: bool, gathered: Option<Gathered>) -> Result<(), String> {
     let state = app.state::<AppState>();
     let total = groups.iter().map(|g| g.steps.len()).sum();
-    let stop = Arc::new(tokio::sync::Notify::new());
+    let stop = Arc::new(BulkStop::default());
     let restart = Arc::new(StepRestart::default());
     {
         let mut running = state.bulk_connect.lock().unwrap();
@@ -2002,7 +2390,253 @@ fn run_sign_ins(app: &AppHandle, groups: Vec<bulk::Group>, by_email: bool, monit
                 at: 0,
                 total,
             };
+            let mut skip_until = 0usize;
             for (in_group, step) in group.steps.iter().enumerate() {
+                if in_group < skip_until {
+                    continue;
+                }
+                // Simultaneous multi-machine wave for Gemini (Profile window only, capped at
+                // `bulk::MAX_GEMINI_WAVE`): start distinct computers' loopback listeners and SSH
+                // tunnels together in the email's single browser profile with staggered starts and
+                // serialized tab opens so Google is asked once per email without freezing the UI.
+                let wave_len = if email_window.window == signin::Window::Profile {
+                    bulk::gemini_wave(&group.steps, in_group)
+                } else {
+                    1
+                };
+                if wave_len > 1 {
+                    let wave_start = position;
+                    position += wave_len;
+                    done += wave_len;
+                    if let Err(problem) = desktop_shown() {
+                        done -= wave_len;
+                        mark(wave_start, StepState::Failed, Some(problem.clone()));
+                        error = Some(problem);
+                        break 'groups;
+                    }
+                    let free = async {
+                        while h.state::<AppState>().account_operations.busy(monitoring::SIGN_IN) {
+                            tokio::time::sleep(Duration::from_millis(250)).await;
+                        }
+                    };
+                    let stopped = tokio::select! {
+                        _ = free => false,
+                        _ = stop.notified() => true,
+                    };
+                    if stopped {
+                        done -= wave_len;
+                        mark(wave_start, StepState::Failed, Some("signin_stopped".into()));
+                        error = Some("signin_stopped".into());
+                        break 'groups;
+                    }
+                    let wave_has_local = (0..wave_len).any(|o| group.steps[in_group + o].machine.is_none());
+                    let mut wave_sign_in = (!wave_has_local)
+                        .then(|| h.state::<AppState>().account_operations.begin_key(monitoring::SIGN_IN).ok())
+                        .flatten();
+                    let session = email_window.relayed(|| email_profile(group.email.as_deref(), &lang));
+                    if let Some(s) = session.as_deref() {
+                        s.rearm();
+                    }
+                    // Batch initial Running states + BulkConnect wave metadata into one publish_bulk
+                    // so we don't trigger a burst of roster syncs at wave start.
+                    let mut wave_running = Vec::new();
+                    let mut wave_dropped = Vec::new();
+                    for offset in 0..wave_len {
+                        let step_idx = in_group + offset;
+                        let at = wave_start + offset;
+                        let step = &group.steps[step_idx];
+                        if let Some(m) = &step.machine {
+                            if let Some(reason) = dropped.get(&m.id) {
+                                wave_dropped.push((step_idx, at, reason.clone()));
+                                continue;
+                            }
+                        }
+                        wave_running.push((offset, step_idx, at));
+                    }
+                    let first_target = group.steps[in_group].target.clone();
+                    let first_kind = group.steps[in_group].kind;
+                    publish_bulk(&h, |b| {
+                        let now = Some(chrono::Utc::now());
+                        b.done = done.saturating_sub(wave_len);
+                        b.current = Some(first_target.clone());
+                        b.kind = by_email.then_some(first_kind);
+                        b.email = if by_email { index + 1 } else { 0 };
+                        b.still_waiting = false;
+                        b.window = Some(email_window.window);
+                        for &(_, _, at) in &wave_running {
+                            if let Some(s) = b.steps.get_mut(at) {
+                                s.started_at = now;
+                                s.state = StepState::Running;
+                                s.error = None;
+                            }
+                        }
+                        for &(_, at, ref reason) in &wave_dropped {
+                            if let Some(s) = b.steps.get_mut(at) {
+                                s.ended_at = now;
+                                s.state = StepState::Skipped;
+                                s.error = Some(reason.clone());
+                            }
+                        }
+                    });
+                    for &(step_idx, _, _) in &wave_dropped {
+                        page.steps[step_idx].1 = signin::PageStep::Left;
+                    }
+                    for &(_, step_idx, at) in &wave_running {
+                        page.at = at + 1;
+                        page.steps[step_idx].1 = signin::PageStep::Opening;
+                    }
+                    if let Some(s) = session.as_deref() {
+                        s.show(&page);
+                    }
+                    let page_lock = Arc::new(Mutex::new(page));
+                    let wave_stop = Arc::new(BulkStop::default());
+                    let mut wave_futs = futures::stream::FuturesUnordered::new();
+                    for (offset, step_idx, at) in wave_running {
+                        let step = group.steps[step_idx].clone();
+                        let h = h.clone();
+                        let session = session.clone();
+                        let window = email_window.window;
+                        let stop = stop.clone();
+                        let wave_stop = wave_stop.clone();
+                        let page_lock = page_lock.clone();
+                        let added_local = step.machine.is_none() && added.contains(&(step.target.provider, &step.target.id));
+                        wave_futs.push(async move {
+                            // Stagger remote SSH + tunnel launches slightly so parallel waves never
+                            // spike SSH/Win32 kernel table lookups simultaneously.
+                            if step.machine.is_some() && offset > 0 {
+                                let delay = Duration::from_millis(400 * offset as u64);
+                                tokio::select! {
+                                    biased;
+                                    _ = stop.notified() => return (step_idx, at, step, Err("signin_stopped".into())),
+                                    _ = wave_stop.notified() => return (step_idx, at, step, Err("signin_stopped".into())),
+                                    _ = tokio::time::sleep(delay) => {}
+                                }
+                            }
+                            let outcome = if let Some(machine) = &step.machine {
+                                relayed_wave_step(
+                                    &h,
+                                    &step,
+                                    machine,
+                                    window,
+                                    session.as_ref(),
+                                    &stop,
+                                    &wave_stop,
+                                    |open| {
+                                        publish_bulk(&h, |b| if let Some(s) = b.steps.get_mut(at) { s.page_at = open.then(chrono::Utc::now) });
+                                        let mut p = page_lock.lock().unwrap();
+                                        p.steps[step_idx].1 = if open { signin::PageStep::Open } else { signin::PageStep::Opening };
+                                        if let Some(s) = session.as_deref() {
+                                            s.show(&p);
+                                        }
+                                    },
+                                )
+                                .await
+                            } else {
+                                local_wave_step(
+                                    &h,
+                                    &step,
+                                    window,
+                                    session.as_ref(),
+                                    &stop,
+                                    &wave_stop,
+                                    added_local,
+                                    |open| {
+                                        publish_bulk(&h, |b| if let Some(s) = b.steps.get_mut(at) { s.page_at = open.then(chrono::Utc::now) });
+                                        let mut p = page_lock.lock().unwrap();
+                                        p.steps[step_idx].1 = if open { signin::PageStep::Open } else { signin::PageStep::Opening };
+                                        if let Some(s) = session.as_deref() {
+                                            s.show(&p);
+                                        }
+                                    },
+                                )
+                                .await
+                            };
+                            (step_idx, at, step, outcome)
+                        });
+                    }
+                    use futures::StreamExt;
+                    let mut stop_run = false;
+                    while let Some((step_idx, at, step, outcome)) = wave_futs.next().await {
+                        // Once the local step releases `monitoring::SIGN_IN`, claim it for the rest
+                        // of the wave so no background auto-connect or manual click collides.
+                        if step.machine.is_none() && wave_sign_in.is_none() && !wave_futs.is_empty() {
+                            wave_sign_in = h.state::<AppState>().account_operations.begin_key(monitoring::SIGN_IN).ok();
+                        }
+                        match outcome {
+                            Ok(true) => {
+                                mark(at, StepState::Done, None);
+                                if step.machine.is_none() && step.kind == bulk::Kind::Add {
+                                    added.insert((group.steps[step_idx].target.provider, &group.steps[step_idx].target.id));
+                                }
+                                let mut p = page_lock.lock().unwrap();
+                                p.steps[step_idx].1 = signin::PageStep::Done;
+                                if let Some(s) = session.as_deref() {
+                                    s.show(&p);
+                                }
+                            }
+                            Ok(false) => {
+                                mark(at, StepState::Skipped, None);
+                                let mut p = page_lock.lock().unwrap();
+                                p.steps[step_idx].1 = signin::PageStep::Skipped;
+                                if let Some(s) = session.as_deref() {
+                                    s.show(&p);
+                                }
+                            }
+                            Err(e) => {
+                                if let Some(machine) = &step.machine {
+                                    match relay::fault(&e) {
+                                        relay::Fault::StopRun => {
+                                            done -= 1;
+                                            mark(at, StepState::Failed, Some(e.clone()));
+                                            if error.is_none() {
+                                                error = Some(e);
+                                                failed_provider = Some(step.target.provider);
+                                            }
+                                            stop_run = true;
+                                            wave_stop.trigger();
+                                        }
+                                        fault => {
+                                            mark(at, StepState::Skipped, Some(e.clone()));
+                                            {
+                                                let mut p = page_lock.lock().unwrap();
+                                                p.steps[step_idx].1 = signin::PageStep::Left;
+                                                if let Some(s) = session.as_deref() {
+                                                    s.show(&p);
+                                                }
+                                            }
+                                            let strikes = strikes.entry(machine.id.clone()).or_default();
+                                            *strikes += u32::from(fault == relay::Fault::SkipStep);
+                                            let skipped = if fault == relay::Fault::DropComputer || *strikes >= 2 {
+                                                dropped.insert(machine.id.clone(), e.clone());
+                                                relay::Skipped::computer(&machine.name, &e)
+                                            } else {
+                                                relay::Skipped { account: step.target.account.clone(), ..relay::Skipped::computer(&machine.name, &e) }
+                                            };
+                                            publish_bulk(&h, |b| b.left_out.push(skipped));
+                                        }
+                                    }
+                                } else {
+                                    done -= 1;
+                                    mark(at, StepState::Failed, Some(e.clone()));
+                                    if error.is_none() {
+                                        error = Some(e);
+                                        failed_provider = Some(step.target.provider);
+                                    }
+                                    stop_run = true;
+                                    wave_stop.trigger();
+                                }
+                            }
+                        }
+                    }
+                    drop(wave_sign_in);
+                    page = Arc::try_unwrap(page_lock).ok().unwrap().into_inner().unwrap();
+                    if stop_run {
+                        drop(email_window);
+                        break 'groups;
+                    }
+                    skip_until = in_group + wave_len;
+                    continue;
+                }
                 let target = &step.target;
                 let at = position;
                 position += 1;
@@ -2245,7 +2879,11 @@ fn run_sign_ins(app: &AppHandle, groups: Vec<bulk::Group>, by_email: bool, monit
                             // Retry from elsewhere hears it is not waiting (see `restartable`).
                             _ = &mut closed => {
                                 publish_bulk(&h, |b| b.still_waiting = false);
-                                break tokio::time::timeout(SIGN_IN_GRACE, &mut run).await.unwrap_or_else(|_| Err("signin_window_closed".into()));
+                                break tokio::select! {
+                                    biased;
+                                    _ = stop.notified() => Err("signin_stopped".into()),
+                                    res = tokio::time::timeout(SIGN_IN_GRACE, &mut run) => res.unwrap_or_else(|_| Err("signin_window_closed".into())),
+                                };
                             }
                             e = &mut watch => break Err(e),
                             _ = &mut opened, if opening => {
@@ -2591,7 +3229,8 @@ fn left_out_text(lang: &str, left: &[relay::Skipped]) -> String {
 }
 
 /// This computer as `relay::drive` uses it: the user's own SSH to the other computer, the tunnel,
-/// and this computer's browser in the email's window.
+/// and this computer's browser in the email's window. `open_lock` serializes concurrent tab opens
+/// during a simultaneous multi-machine Gemini wave so all tabs land in one browser window.
 struct AppDesk {
     target: signin::Target,
 }
@@ -2610,11 +3249,168 @@ impl relay::Desk for AppDesk {
     }
 }
 
+/// How long a Gemini loopback sign-in inside a wave may keep exchanging its code after the browser closes.
+const WAVE_SIGN_IN_GRACE: Duration = Duration::from_secs(15);
+
+/// One remote computer's Gemini sign-in inside a simultaneous fleet wave (no `monitoring::SIGN_IN`
+/// lock contention so distinct computers in the wave tunnel and open tabs concurrently).
+#[allow(clippy::too_many_arguments)]
+async fn relayed_wave_step(
+    h: &AppHandle,
+    step: &bulk::Step,
+    machine: &bulk::Machine,
+    window: signin::Window,
+    session: Option<&Arc<signin::Session>>,
+    stop: &BulkStop,
+    wave_stop: &BulkStop,
+    mut on_page: impl FnMut(bool),
+) -> Result<bool, String> {
+    let target = relay_target(window, session.map(|s| &**s))?;
+    let from = presence::identity().map(|(id, _)| id.to_string()).ok_or("relay_failed")?;
+    let _open = h.state::<AppState>().sign_ins.open();
+    let stopper: Arc<dyn Fn(&str, &str) + Send + Sync> = Arc::new(|host: &str, step: &str| {
+        let (host, step) = (host.to_owned(), step.to_owned());
+        std::thread::spawn(move || {
+            let _ = pairing::relay_call(&pairing::Ssh, &host, &door::Request::RelayStop { step }, Duration::ZERO);
+        });
+    });
+    let relayed = relay::Relayed::new(&machine.host, stopper);
+    let (shared, host, ids, owned) = (
+        relayed.shared.clone(),
+        machine.host.clone(),
+        relay::Ids { from, machine: machine.id.clone() },
+        step.clone(),
+    );
+    let pages = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let counted = pages.clone();
+    let desk = AppDesk { target };
+    let task = tauri::async_runtime::spawn_blocking(move || {
+        relay::drive(&desk, &host, &ids, &owned, &shared, &|| {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        })
+    });
+    let mut run = Box::pin(async move { task.await.unwrap_or_else(|_| Err("relay_failed".into())) });
+    let closed = browser_closed(session.map(|s| &**s), None);
+    tokio::pin!(closed);
+    let mut shown = 0;
+    let outcome = loop {
+        let opened = {
+            let pages = pages.clone();
+            async move {
+                while pages.load(std::sync::atomic::Ordering::SeqCst) <= shown {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+            }
+        };
+        tokio::select! {
+            biased;
+            outcome = &mut run => break outcome,
+            _ = stop.notified() => break Err("signin_stopped".into()),
+            _ = wave_stop.notified() => break Err("signin_stopped".into()),
+            _ = &mut closed => {
+                if shown == 0 {
+                    break Err("signin_window_closed".into());
+                }
+                break tokio::select! {
+                    biased;
+                    _ = stop.notified() => Err("signin_stopped".into()),
+                    _ = wave_stop.notified() => Err("signin_stopped".into()),
+                    res = tokio::time::timeout(WAVE_SIGN_IN_GRACE, &mut run) => res.unwrap_or_else(|_| Err("signin_window_closed".into())),
+                };
+            }
+            _ = opened => {
+                shown = pages.load(std::sync::atomic::Ordering::SeqCst);
+                on_page(true);
+            }
+        }
+    };
+    drop(relayed);
+    outcome
+}
+
+/// This computer's own Gemini sign-in inside a simultaneous fleet wave.
+#[allow(clippy::too_many_arguments)]
+async fn local_wave_step(
+    h: &AppHandle,
+    step: &bulk::Step,
+    window: signin::Window,
+    session: Option<&Arc<signin::Session>>,
+    stop: &BulkStop,
+    wave_stop: &BulkStop,
+    added_local: bool,
+    mut on_page: impl FnMut(bool),
+) -> Result<bool, String> {
+    let target = &step.target;
+    let still = {
+        let state = h.state::<AppState>();
+        let snapshot = state.snapshot.lock().unwrap();
+        let account = snapshot.accounts.iter().find(|a| a.provider == target.provider && a.id == target.id);
+        match step.kind {
+            bulk::Kind::Add => account.is_none(),
+            bulk::Kind::Renew => account.is_some_and(|a| !a.active),
+            bulk::Kind::Connect => account.is_some() || added_local,
+        }
+    };
+    let still = still && match step.kind {
+        bulk::Kind::Add => true,
+        bulk::Kind::Renew => cli_sign_in_due(h, target),
+        bulk::Kind::Connect => needs_monitor_sign_in(h, target).await,
+    };
+    if !still {
+        return Ok(false);
+    }
+    let placed = Arc::new(Placed::default());
+    let opens = Opens::Here {
+        window,
+        session: (window == signin::Window::Profile).then(|| session.cloned()).flatten(),
+        placed: placed.clone(),
+    };
+    let since = std::time::SystemTime::now();
+    let run = async {
+        match step.kind {
+            bulk::Kind::Add | bulk::Kind::Renew => add_expected(h, step, &opens).await,
+            bulk::Kind::Connect => {
+                let key = format!("{}:{}", target.provider.name(), target.id);
+                auto_monitor_saved(h, |t| t.manual(&key, true));
+                match start_monitoring_login(h.clone(), target.provider, target.id.clone(), false, Some(opens)).await {
+                    Ok(task) => AbortOnDrop(task).await.unwrap_or_else(|_| Err("monitor_login_failed".into())).map(|()| true),
+                    Err(e) => Err(e),
+                }
+            }
+        }
+    };
+    let mut run = Box::pin(run);
+    let closed = browser_closed(session.map(|s| &**s), Some(&placed));
+    tokio::pin!(closed);
+    let mut opened = Box::pin(page_opened(session.map(|s| &**s), since));
+    let mut opening = true;
+    loop {
+        tokio::select! {
+            biased;
+            outcome = &mut run => return outcome,
+            _ = stop.notified() => return Err("signin_stopped".into()),
+            _ = wave_stop.notified() => return Err("signin_stopped".into()),
+            _ = &mut closed => {
+                return tokio::select! {
+                    biased;
+                    _ = stop.notified() => Err("signin_stopped".into()),
+                    _ = wave_stop.notified() => Err("signin_stopped".into()),
+                    res = tokio::time::timeout(WAVE_SIGN_IN_GRACE, &mut run) => res.unwrap_or_else(|_| Err("signin_window_closed".into())),
+                };
+            }
+            _ = &mut opened, if opening => {
+                opening = false;
+                on_page(true);
+            }
+        }
+    }
+}
+
 /// What a run's turn at one sign-in answers to: Stop, "Retry this sign-in" (the run's own,
 /// asked for its `at`th sign-in), the account its notifications name, and where they say it waits
 /// (`place_key`).
 struct Turn<'a> {
-    stop: &'a tokio::sync::Notify,
+    stop: &'a BulkStop,
     restart: &'a Arc<StepRestart>,
     at: usize,
     account: &'a str,
@@ -2692,7 +3488,11 @@ async fn relayed_turn(h: &AppHandle, step: &bulk::Step, machine: &bulk::Machine,
             // As for a sign-in here: the provider's "done" page closed while the other computer saves.
             _ = &mut closed => {
                 publish_bulk(h, |b| b.still_waiting = false);
-                break tokio::time::timeout(SIGN_IN_GRACE, &mut run).await.unwrap_or_else(|_| Err("signin_window_closed".into()));
+                break tokio::select! {
+                    biased;
+                    _ = stop.notified() => Err("signin_stopped".into()),
+                    res = tokio::time::timeout(SIGN_IN_GRACE, &mut run) => res.unwrap_or_else(|_| Err("signin_window_closed".into())),
+                };
             }
             e = &mut watch => break Err(e),
             _ = opened => {
@@ -2938,7 +3738,7 @@ fn stop_sign_ins(state: tauri::State<AppState>) {
 
 fn stop_running_sign_ins(state: &AppState) {
     if let Some(stop) = state.bulk_stop.lock().unwrap().as_ref() {
-        stop.notify_one();
+        stop.trigger();
     }
 }
 
@@ -3266,10 +4066,10 @@ async fn finish_wind_down(app: &AppHandle) {
         return;
     }
     let leased = state.leases.lock().unwrap().accounts();
-    let Some((_, target)) = balancer::decide_avoiding(&accounts, &settings, &HashMap::new(), &leased)
+    let last = state.last_switch.lock().unwrap().clone();
+    let Some((_, target)) = balancer::decide_avoiding(&accounts, &settings, &last, &leased)
         .into_iter().find(|(p, _)| *p == Provider::Claude) else { return };
-    if switch_to(app, Provider::Claude, target, true).await.is_ok() {
-        state.last_switch.lock().unwrap().insert(Provider::Claude, Instant::now());
+    if switch_to(app, Provider::Claude, target, SwitchOrigin::Balance).await.is_ok() {
         do_refresh(app).await;
     }
 }
@@ -3675,6 +4475,12 @@ fn store_settings(app: &AppHandle, held: tokio::sync::MutexGuard<'_, ()>, settin
     settings::save(&settings)?;
     diagnostics::set_crash_records(settings.crash_records);
     let previous = std::mem::replace(&mut *app.state::<AppState>().settings.lock().unwrap(), settings.clone());
+    for provider in Provider::ALL {
+        if (previous.desktop.guide(provider) && !settings.desktop.guide(provider))
+            || (previous.desktop.automatic(provider) && !settings.desktop.automatic(provider)) {
+            desktop_guide(provider).fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
     apply_settings(app);
     if previous.switcher_hotkey != settings.switcher_hotkey || previous.compact_hotkey != settings.compact_hotkey {
         apply_hotkey(app);
@@ -3989,8 +4795,7 @@ async fn refresh_locked(app: &AppHandle) -> Snapshot {
         carry_over(&mut accounts, &previous);
         apply_shared(&state, &settings, &mut accounts);
         *state.snapshot.lock().unwrap() = Snapshot { accounts, updated_at: Some(chrono::Utc::now()) };
-        if switch_to(app, provider, id.clone(), true).await.is_ok() {
-            state.last_switch.lock().unwrap().insert(provider, Instant::now());
+        if switch_to(app, provider, id.clone(), SwitchOrigin::Balance).await.is_ok() {
             for a in list.iter_mut().filter(|a| a.provider == provider) {
                 let now_active = a.id == id;
                 if now_active != a.active {
@@ -5240,8 +6045,9 @@ mod sign_in_tests {
         assert_eq!(count(readiness, "pairing::assess("), 1, "readiness assesses once, with the sign-in window it read\n{readiness}");
         assert!(matches!((find(readiness, report), find(readiness, assessed)), (Some(read), Some(assess)) if read < assess),
             "readiness assesses with the sign-in window it read, which says whether this computer's own sign-ins need Edge or Chrome\n{readiness}");
-        // A window of its own only outside a run: Add account's, and a monitoring sign-in's given none.
-        assert_eq!(places(&code, "Opens::own(").len(), 2, "Opens::own is called only by Add account and by a monitoring sign-in given no window");
+        // A window of its own only outside a run: Add account's, a monitoring sign-in's given none,
+        // and Use re-authenticating a missing/expired CLI sign-in.
+        assert_eq!(places(&code, "Opens::own(").len(), 3, "Opens::own is called only by Add account, a monitoring sign-in given no window, and reauth_and_switch");
         let add = function(&code, "app.rs", "async fn start_add_account(", T);
         assert!(has(add, "let opens = Opens::own(&app);"), "{add}");
         let monitoring = function(&code, "app.rs", "async fn start_monitoring_login(", T);
@@ -5854,6 +6660,8 @@ pub fn run() {
         settings_lock: tokio::sync::Mutex::new(()),
         account_operations: monitoring::Operations::default(),
         sign_ins: monitoring::SignIns::default(),
+        switch_gate: tokio::sync::Mutex::new(()),
+        desktop_pending: Mutex::default(),
         last_switch: Mutex::default(),
         wind_down: Mutex::default(),
         recent: Mutex::default(),
@@ -6000,6 +6808,31 @@ pub fn run() {
         ])
         .setup(|app| {
             app.state::<AppState>().diagnostics.start();
+            // Background preflight: ensure @google/gemini-cli (and agy CLI when Antigravity Desktop
+            // is signed in) are installed independently so Gemini auth and Antigravity usage work
+            // on every machine without blocking startup or each other.
+            if app.state::<AppState>().settings.lock().unwrap().providers.gemini {
+                tauri::async_runtime::spawn(async {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    let _ = tauri::async_runtime::spawn_blocking(crate::cli::ensure_gemini_cli).await;
+                });
+                let h_agy = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    let had = crate::cli::find_antigravity().is_some();
+                    if !had && tauri::async_runtime::spawn_blocking(crate::cli::ensure_antigravity_cli).await.unwrap_or(false) {
+                        {
+                            let state = h_agy.state::<AppState>();
+                            let mut cache = state.usage_cache.lock().unwrap();
+                            let keys: Vec<String> = cache.keys().filter(|k| k.starts_with("Gemini:")).cloned().collect();
+                            for k in keys {
+                                providers::retry_now(&mut cache, &k);
+                            }
+                        }
+                        refresh_soon(&h_agy);
+                    }
+                });
+            }
             // Old diagnostics exports and window captures would otherwise pile up for ever.
             tauri::async_runtime::spawn_blocking(|| {
                 if let Some(dir) = door::exports_dir() { diagnostics::prune_exports(&dir, std::time::SystemTime::now()); }
@@ -6069,6 +6902,10 @@ pub fn run() {
             std::thread::spawn(move || dock::keep_docked(h));
             tauri::async_runtime::spawn(refresh_loop(handle.clone()));
             if !settings::isolated() {
+                #[cfg(windows)]
+                for provider in [Provider::Claude, Provider::Gemini] {
+                    tauri::async_runtime::spawn(follow_desktop(handle.clone(), provider));
+                }
                 tauri::async_runtime::spawn(updates::run_loop(handle.clone()));
             }
             // Agents use Settings' operations through `slopbar-mcp`, which knocks here.

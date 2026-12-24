@@ -11,6 +11,9 @@ pub enum Endpoint {
     ClaudeUsage,
     CodexUsage,
     CodexResetDetails,
+    GeminiLoadCodeAssist,
+    GeminiQuota,
+    GeminiAgyUsage,
 }
 #[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -75,6 +78,12 @@ pub enum Field {
     UnavailableReason,
     /// The client the provider took the request for (`event_props.surface`).
     EventSurface,
+    // Gemini Cloud Code Assist & Antigravity quota fields.
+    CurrentTier,
+    Buckets,
+    Groups,
+    RemainingFraction,
+    ResetTime,
 }
 #[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -353,7 +362,11 @@ pub fn capture(endpoint: Endpoint, status: u16, raw: &Value) -> Evidence {
         .into_iter()
         .map(|(f, key)| (f, key, raw.get("rate_limit").and_then(|v| v.get(key))))
         .collect(),
-        Endpoint::CodexResetDetails | Endpoint::ClaudeProfile => vec![],
+        Endpoint::CodexResetDetails
+        | Endpoint::ClaudeProfile
+        | Endpoint::GeminiLoadCodeAssist
+        | Endpoint::GeminiQuota
+        | Endpoint::GeminiAgyUsage => vec![],
     };
     for (f, _, w) in &windows {
         e.probe(*f, None, None, *w, Parse::Object);
@@ -506,7 +519,7 @@ pub fn capture(endpoint: Endpoint, status: u16, raw: &Value) -> Evidence {
         ] {
             e.probe(f, Some(Credits), None, c.get(key), parse);
         }
-    } else {
+    } else if endpoint == Endpoint::CodexResetDetails {
         e.probe(Credits, None, None, raw.get("credits"), Parse::Array);
         if let Some(credits) = raw.get("credits").and_then(Value::as_array) {
             e.truncated |= credits.len() > 64;
@@ -517,6 +530,38 @@ pub fn capture(endpoint: Endpoint, status: u16, raw: &Value) -> Evidence {
                     (ExpiresAt, "expires_at", Parse::Time),
                 ] {
                     e.probe(f, Some(Credits), Some(i as u16), c.get(key), parse);
+                }
+            }
+        }
+    } else if endpoint == Endpoint::GeminiLoadCodeAssist {
+        e.probe(CurrentTier, None, None, raw.get("currentTier"), Parse::Object);
+    } else if matches!(endpoint, Endpoint::GeminiQuota | Endpoint::GeminiAgyUsage) {
+        let root = if endpoint == Endpoint::GeminiAgyUsage {
+            raw.get("command").and_then(|c| c.get("data")).unwrap_or(raw)
+        } else {
+            raw
+        };
+        e.probe(Buckets, None, None, root.get("buckets"), Parse::Array);
+        e.probe(Groups, None, None, root.get("groups"), Parse::Array);
+        let mut idx = 0u16;
+        if let Some(buckets) = root.get("buckets").and_then(Value::as_array) {
+            e.truncated |= buckets.len() > 32;
+            for b in buckets.iter().take(32) {
+                e.probe(RemainingFraction, Some(Buckets), Some(idx), get(b, "remaining_fraction", "remainingFraction"), Parse::Decimal);
+                e.probe(ResetTime, Some(Buckets), Some(idx), get(b, "reset_time", "resetTime"), Parse::Time);
+                idx += 1;
+            }
+        }
+        if let Some(groups) = root.get("groups").and_then(Value::as_array) {
+            for g in groups.iter().take(8) {
+                if let Some(buckets) = g.get("buckets").and_then(Value::as_array) {
+                    for b in buckets.iter().take(16) {
+                        if idx < 32 {
+                            e.probe(RemainingFraction, Some(Buckets), Some(idx), get(b, "remaining_fraction", "remainingFraction"), Parse::Decimal);
+                            e.probe(ResetTime, Some(Buckets), Some(idx), get(b, "reset_time", "resetTime"), Parse::Time);
+                            idx += 1;
+                        }
+                    }
                 }
             }
         }

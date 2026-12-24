@@ -17,6 +17,7 @@ pub struct Source {
     /// Explicit config dirs (only honored for the native source, from env vars).
     pub claude_dir: Option<PathBuf>,
     pub codex_dir: Option<PathBuf>,
+    pub gemini_dir: Option<PathBuf>,
     /// The WSL distro this source lives in, if any.
     pub distro: Option<String>,
     /// The home directory as seen from inside the source (e.g. /home/me in WSL).
@@ -29,6 +30,9 @@ impl Source {
     }
     pub fn codex_dir(&self) -> PathBuf {
         self.codex_dir.clone().unwrap_or_else(|| self.home.join(".codex"))
+    }
+    pub fn gemini_dir(&self) -> PathBuf {
+        self.gemini_dir.clone().unwrap_or_else(|| self.home.join(".gemini"))
     }
     /// Claude Code keeps account details in `.claude.json`: in the home directory by default,
     /// inside the config dir when CLAUDE_CONFIG_DIR is set.
@@ -47,6 +51,9 @@ pub fn discover() -> Vec<Source> {
             label: if cfg!(windows) { "Windows".into() } else { "Local".into() },
             claude_dir: std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from),
             codex_dir: std::env::var_os("CODEX_HOME").map(PathBuf::from),
+            gemini_dir: std::env::var_os("GEMINI_CLI_HOME")
+                .filter(|v| !v.is_empty())
+                .map(|h| PathBuf::from(h).join(".gemini")),
             distro: None,
             native_home: home.to_string_lossy().into_owned(),
             home,
@@ -210,7 +217,19 @@ pub fn listing_stuck(misses: u32) -> bool {
 /// Runs a command, giving up (and ending it) after `limit`. None when it could not start or did
 /// not finish in time.
 pub fn output_within(cmd: &mut Command, limit: Duration) -> Option<Output> {
-    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+    let child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+    collect_output(child, limit)
+}
+
+/// Windows background probes that must not open a browser through a child process.
+/// Never retry without the job if assignment fails.
+pub(crate) fn single_process_output(cmd: &mut Command, limit: Duration) -> Option<Output> {
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    let (child, _job) = crate::login::ProcessTree::spawn_single(cmd).ok()?;
+    collect_output(child, limit)
+}
+
+fn collect_output(mut child: std::process::Child, limit: Duration) -> Option<Output> {
     // Read on another thread so a full pipe can't hold the command up.
     let mut stdout = child.stdout.take()?;
     let (tx, rx) = std::sync::mpsc::channel();
@@ -271,9 +290,11 @@ fn save_known(with_logins: Vec<String>) {
     }
 }
 
-/// Whether a home holds a CLI sign-in (Claude Code's or Codex's).
+/// Whether a home holds a CLI sign-in (Claude Code's, Codex's or Gemini CLI's).
 fn has_logins(source: &Source) -> bool {
-    source.claude_dir().join(".credentials.json").exists() || source.codex_dir().join("auth.json").exists()
+    source.claude_dir().join(".credentials.json").exists()
+        || source.codex_dir().join("auth.json").exists()
+        || source.gemini_dir().join("oauth_creds.json").exists()
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -374,6 +395,7 @@ fn wsl_source(distro: &str, limit: Duration) -> Result<Option<Source>, ()> {
         home: unc,
         claude_dir: None,
         codex_dir: None,
+        gemini_dir: None,
         distro: Some(distro.to_string()),
         native_home: home,
     }))
@@ -449,6 +471,18 @@ mod tests {
         assert_eq!(parse_distros(&decode_wsl_output(&utf16)), ["Ubuntu-22.04", "Debian"]);
         assert_eq!(parse_distros(&decode_wsl_output(text.as_bytes())), ["Ubuntu-22.04", "Debian"]);
         assert!(parse_distros("").is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn background_probe_can_print_but_cannot_launch_another_process() {
+        let mut cmd = command("cmd.exe");
+        cmd.args(["/d", "/c", "echo parent & cmd.exe /d /c echo child"]);
+        let limit = Duration::from_secs(15);
+        let plain = output_within(&mut cmd, limit).unwrap();
+        assert!(String::from_utf8_lossy(&plain.stdout).contains("child"));
+        let limited = single_process_output(&mut cmd, limit).unwrap();
+        assert_eq!(String::from_utf8_lossy(&limited.stdout).trim(), "parent");
     }
 
     #[cfg(windows)]
