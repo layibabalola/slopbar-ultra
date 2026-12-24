@@ -711,10 +711,10 @@ async fn switch_desktop(app: &AppHandle, provider: Provider, id: &str, generatio
     let settings = app.state::<AppState>().settings.lock().unwrap().clone();
     let guide = desktop_guide(provider);
     if guide.load(std::sync::atomic::Ordering::SeqCst) != generation { return DesktopSwitch::Off; }
-    if local_use && settings.desktop.automatic(provider) {
+    if local_use && settings.desktop.automatic(provider) && provider == Provider::Gemini {
         return automatic_desktop(app, provider, id, generation);
     }
-    if !settings.desktop.guide(provider) {
+    if !(local_use && settings.desktop.automatic(provider)) && !settings.desktop.guide(provider) {
         return DesktopSwitch::Off;
     }
     let apps = tauri::async_runtime::spawn_blocking(desktop_apps::read).await.unwrap_or_default();
