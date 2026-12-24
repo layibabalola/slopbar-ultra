@@ -3091,7 +3091,7 @@ export function errorText(provider, code) {
  * Usage was read when only monitoring failed, so the network's proxy stopping monitoring is said to
  * be monitoring's (`widget::account_error` says the same). */
 /** Monitoring errors only a new sign-in clears (`monitoring::SIGN_IN_ERRORS`). */
-const SIGN_IN_ERRORS = ["monitor_reconnect", "monitor_uncertain", "monitor_wrong_account", "monitor_setup"];
+export const SIGN_IN_ERRORS = ["monitor_reconnect", "monitor_uncertain", "monitor_wrong_account", "monitor_setup"];
 
 export function accountErrorText(provider, a) {
   // Ended on the provider's fixed limit (`monitor_renewal`): what happened, not a fault.

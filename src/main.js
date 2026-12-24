@@ -1,4 +1,4 @@
-import { t, windowResetText, windowLabel, errorText, accountErrorText, creditsText, time, dayTime, translateDom, setLanguage, setSystemLocale, setThisMachine, setSharing, duration, resetText, groupResets, visibleResetWindows, placesText, compactPlaces, overlapText, seatsText, shownReading, resetSince, currentWindows, coveredMonitoring } from "./i18n.js";
+import { t, windowResetText, windowLabel, errorText, accountErrorText, creditsText, time, dayTime, translateDom, setLanguage, setSystemLocale, setThisMachine, setSharing, duration, resetText, groupResets, visibleResetWindows, placesText, compactPlaces, overlapText, seatsText, shownReading, resetSince, currentWindows, coveredMonitoring, SIGN_IN_ERRORS } from "./i18n.js";
 import { MARK } from "./marks.js";
 import { observeFrontend } from "./diagnostics.js";
 import { creditAdviceText } from "./alerts.js";
@@ -293,12 +293,32 @@ function renderCompactList(snap) {
     // A saved CLI sign-in that ended is a problem too: Use would stop the CLI.
     const cli = cliSignInText(a);
     // While another computer covers it, a monitoring sign-in to make here is no "!" (Health: a warning),
-    // except for Gemini, where every machine monitors independently. No monitoring is the eye-slash's
-    // to say, for every provider, also when it is the error ("monitor_setup": connect monitoring to
-    // read it while idle). A token-only login has no account to connect: no eye-slash.
-    const monitorMark = !a.monitor_connected && !String(a.id ?? "").startsWith("token:");
-    const askedToConnect = monitorMark && (a.error ?? a.monitor_error) === "monitor_setup";
-    const problem = ((coveredMonitoring(a) && a.provider !== "gemini") || askedToConnect ? "" : accountErrorText(PROVIDER_NAME[a.provider], a))
+    // except for Gemini, where every machine monitors independently. No monitoring or an expired,
+    // refused, or soon-ending monitoring sign-in is the eye-slash's to say, for every provider, also
+    // when it is the error (e.g. "monitor_setup", "monitor_reconnect"). A token-only login has no
+    // account to connect: no eye-slash.
+    const tokenOnly = String(a.id ?? "").startsWith("token:");
+    const monitorErr = a.monitor_error ?? a.error;
+    const monitorEndingSoon = a.monitor_renewal === "ending" && new Date(a.monitor_ends_at) - Date.now() <= WARN_MS;
+    const monitorNeedsReauth = a.monitor_connected && (
+      a.monitor_renewal === "ended"
+      || a.monitor_renewal === "refused"
+      || monitorEndingSoon
+      || SIGN_IN_ERRORS.includes(monitorErr)
+    );
+    const monitorMark = !tokenOnly && (!a.monitor_connected || monitorNeedsReauth);
+    const monitorTitle = monitorNeedsReauth
+      ? (a.monitor_renewal === "ended"
+        ? t("monitorEnded")
+        : SIGN_IN_ERRORS.includes(monitorErr)
+          ? accountErrorText(PROVIDER_NAME[a.provider], a)
+          : a.monitor_renewal === "refused"
+            ? t("monitorRejectedHint")
+            : t("monitorReconnect"))
+      : t("monitorMark");
+    const monitorLabel = `${t(a.monitor_connected ? "monitorReconnect" : "monitorConnect")}: ${accountName(a)}`;
+    const shownByMonitorMark = monitorMark && SIGN_IN_ERRORS.includes(a.error ?? a.monitor_error);
+    const problem = ((coveredMonitoring(a) && a.provider !== "gemini") || shownByMonitorMark ? "" : accountErrorText(PROVIDER_NAME[a.provider], a))
       || (cli?.ended ? cli.label : "");
     const used = w ? `${Math.round(w.used_percent)}%` : "—";
     const usedText = w ? [`${windowLabel(w)}: ${used} ${t("used")}`, r.from].filter(Boolean).join(", ") : t("usageUnknown");
@@ -312,7 +332,7 @@ function renderCompactList(snap) {
         <span class="who"><span class="name">${esc(accountName(a))}</span>${where
           ? `<small class="where"><span class="glyph" aria-hidden="true">\uE977</span>${esc(where)}</small>` : ""}</span>
         ${problem ? `<span class="problem" role="img" aria-label="${esc(problem)}">!</span>` : ""}
-        ${monitorMark ? `<button class="monitor mark" data-provider="${a.provider}" data-id="${esc(a.id)}" title="${esc(t("monitorMark"))}" aria-label="${esc(`${t("monitorConnect")}: ${accountName(a)}`)}">${MONITOR_OFF_ICON}</button>` : ""}
+        ${monitorMark ? `<button class="monitor mark${monitorNeedsReauth ? " renew" : ""}" data-provider="${a.provider}" data-id="${esc(a.id)}" title="${esc(monitorTitle)}" aria-label="${esc(monitorLabel)}">${MONITOR_OFF_ICON}</button>` : ""}
         ${overlapBadge(a)}
         ${sparkline(trails[key], { tooltip: false, silent: r.shared })}
         <b class="pct ${r.shared ? "shared" : ""}" style="color:${w ? color(w.used_percent) : "var(--text-2)"}" aria-label="${esc(usedText)}">${r.shared && w ? `<span class="glyph" aria-hidden="true">\uE977</span>` : ""}${used}</b>

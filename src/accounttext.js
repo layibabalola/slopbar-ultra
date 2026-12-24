@@ -177,7 +177,9 @@ export function accountTipLines(a, { sub = null, trail = null, creditAdvice = ""
     // This computer's own reading, said to be its own while another's shows.
     a.fetched_at ? t(reading.shared ? "lastObservedHere" : "lastObserved", { t: ago(a.fetched_at, now) }) + (a.stale ? ` · ${t("lastReading")}` : "") : "",
     accountErrorText(provider, a),
-    t(a.monitor_connected ? "tipMonitorOn" : "tipMonitorOff"),
+    a.monitor_connected && (a.monitor_renewal === "ended" || a.monitor_renewal === "refused")
+      ? (a.monitor_renewal === "ended" ? t("monitorEndedChip") : t("monitorRejected"))
+      : t(a.monitor_connected ? "tipMonitorOn" : "tipMonitorOff"),
     cli ? `${cli.label}: ${cli.hint}` : "",
   ]);
 
