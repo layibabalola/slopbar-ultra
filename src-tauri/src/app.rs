@@ -713,9 +713,6 @@ async fn switch_desktop(app: &AppHandle, provider: Provider, id: &str, generatio
     let settings = app.state::<AppState>().settings.lock().unwrap().clone();
     let guide = desktop_guide(provider);
     if guide.load(std::sync::atomic::Ordering::SeqCst) != generation { return DesktopSwitch::Off; }
-    if local_use && settings.desktop.automatic(provider) && provider == Provider::Gemini {
-        return automatic_desktop(app, provider, id, generation);
-    }
     if !(local_use && settings.desktop.automatic(provider)) && !settings.desktop.guide(provider) {
         return DesktopSwitch::Off;
     }
@@ -743,32 +740,44 @@ async fn switch_desktop(app: &AppHandle, provider: Provider, id: &str, generatio
                 return DesktopSwitch::NotInstalled;
             };
             if *current == uuid {
+                let save_uuid = uuid.clone();
+                tauri::async_runtime::spawn_blocking(move || { let _ = desktop_apps::save_claude_snapshot(&save_uuid); });
                 return DesktopSwitch::Already;
             }
-            let signed_out = tauri::async_runtime::spawn_blocking(desktop_apps::sign_out_claude)
+            let target_uuid = uuid.clone();
+            let switch_result = tauri::async_runtime::spawn_blocking(move || desktop_apps::switch_claude_account(&target_uuid))
                 .await
-                .map(|r| r.is_ok())
-                .unwrap_or(false);
-            if !signed_out {
-                let _ = desktop_apps::open_claude();
-            }
-            let _ = crate::notify::notify(app.clone(), crate::i18n::t(&lang, "desktopGuideTitle", &[("app", "Claude Desktop"), ("name", &name)]),
-                crate::i18n::t(&lang, "desktopGuideBody", &[("app", "Claude Desktop"), ("name", &name)]), None, None);
-            let (watcher, done_name) = (app.clone(), name.clone());
-            tauri::async_runtime::spawn(async move {
-                let cancelled = move || guide.load(std::sync::atomic::Ordering::SeqCst) != generation;
-                let signed = tauri::async_runtime::spawn_blocking(move || desktop_apps::wait_for_claude(&uuid, &cancelled))
-                    .await.unwrap_or(false);
-                if signed {
-                    let lang = crate::i18n::resolve(&watcher.state::<AppState>().settings.lock().unwrap().language);
-                    let _ = crate::notify::notify(watcher.clone(), crate::i18n::t(&lang, "desktopGuideDone", &[("app", "Claude Desktop"), ("name", &done_name)]), String::new(), None, None);
-                    do_refresh(&watcher).await;
+                .unwrap_or_else(|e| Err(std::io::Error::other(e.to_string())));
+            match switch_result {
+                Ok(true) => {
+                    let _ = crate::notify::notify(app.clone(), crate::i18n::t(&lang, "desktopGuideDone", &[("app", "Claude Desktop"), ("name", &name)]), String::new(), None, None);
+                    DesktopSwitch::Restored { expected: name }
                 }
-            });
-            if signed_out {
-                DesktopSwitch::SignedOut { expected: name }
-            } else {
-                DesktopSwitch::Guided { expected: name }
+                Ok(false) => {
+                    let _ = crate::notify::notify(app.clone(), crate::i18n::t(&lang, "desktopGuideTitle", &[("app", "Claude Desktop"), ("name", &name)]),
+                        crate::i18n::t(&lang, "desktopGuideBody", &[("app", "Claude Desktop"), ("name", &name)]), None, None);
+                    let (watcher, done_name) = (app.clone(), name.clone());
+                    tauri::async_runtime::spawn(async move {
+                        let cancelled = move || guide.load(std::sync::atomic::Ordering::SeqCst) != generation;
+                        let wait_uuid = uuid.clone();
+                        let signed = tauri::async_runtime::spawn_blocking(move || desktop_apps::wait_for_claude(&wait_uuid, &cancelled))
+                            .await.unwrap_or(false);
+                        if signed {
+                            let save_uuid = uuid;
+                            let _ = tauri::async_runtime::spawn_blocking(move || desktop_apps::save_claude_snapshot(&save_uuid)).await;
+                            let lang = crate::i18n::resolve(&watcher.state::<AppState>().settings.lock().unwrap().language);
+                            let _ = crate::notify::notify(watcher.clone(), crate::i18n::t(&lang, "desktopGuideDone", &[("app", "Claude Desktop"), ("name", &done_name)]), String::new(), None, None);
+                            do_refresh(&watcher).await;
+                        }
+                    });
+                    DesktopSwitch::SignedOut { expected: name }
+                }
+                Err(_) => {
+                    let _ = desktop_apps::open_claude();
+                    let _ = crate::notify::notify(app.clone(), crate::i18n::t(&lang, "desktopGuideTitle", &[("app", "Claude Desktop"), ("name", &name)]),
+                        crate::i18n::t(&lang, "desktopGuideBody", &[("app", "Claude Desktop"), ("name", &name)]), None, None);
+                    DesktopSwitch::Guided { expected: name }
+                }
             }
         }
         Some(Signed::GeminiEmail(current)) => {
@@ -791,35 +800,62 @@ async fn switch_desktop(app: &AppHandle, provider: Provider, id: &str, generatio
                 return DesktopSwitch::NotInstalled;
             };
             if current.eq_ignore_ascii_case(&email) {
+                let save_email = email.clone();
+                tauri::async_runtime::spawn_blocking(move || { let _ = desktop_apps::save_antigravity_snapshot(&save_email); });
                 return DesktopSwitch::Already;
             }
-            let _ = desktop_apps::open_gemini();
-            let _ = crate::notify::notify(
-                app.clone(),
-                crate::i18n::t(&lang, "desktopGuideTitle", &[("app", "Antigravity"), ("name", &name)]),
-                crate::i18n::t(&lang, "desktopGuideBody", &[("app", "Antigravity"), ("name", &name)]),
-                None,
-                None,
-            );
-            let (watcher, done_name) = (app.clone(), name.clone());
-            tauri::async_runtime::spawn(async move {
-                let cancelled = move || guide.load(std::sync::atomic::Ordering::SeqCst) != generation;
-                let signed = tauri::async_runtime::spawn_blocking(move || desktop_apps::wait_for_gemini(&email, &cancelled))
-                    .await
-                    .unwrap_or(false);
-                if signed {
-                    let lang = crate::i18n::resolve(&watcher.state::<AppState>().settings.lock().unwrap().language);
+            let target_email = email.clone();
+            let switch_result = tauri::async_runtime::spawn_blocking(move || desktop_apps::switch_antigravity_account(&target_email))
+                .await
+                .unwrap_or_else(|e| Err(std::io::Error::other(e.to_string())));
+            match switch_result {
+                Ok(true) => {
+                    let _ = crate::notify::notify(app.clone(), crate::i18n::t(&lang, "desktopGuideDone", &[("app", "Antigravity"), ("name", &name)]), String::new(), None, None);
+                    DesktopSwitch::Restored { expected: name }
+                }
+                Ok(false) => {
                     let _ = crate::notify::notify(
-                        watcher.clone(),
-                        crate::i18n::t(&lang, "desktopGuideDone", &[("app", "Antigravity"), ("name", &done_name)]),
-                        String::new(),
+                        app.clone(),
+                        crate::i18n::t(&lang, "desktopGuideTitle", &[("app", "Antigravity"), ("name", &name)]),
+                        crate::i18n::t(&lang, "desktopGuideBody", &[("app", "Antigravity"), ("name", &name)]),
                         None,
                         None,
                     );
-                    do_refresh(&watcher).await;
+                    let (watcher, done_name) = (app.clone(), name.clone());
+                    tauri::async_runtime::spawn(async move {
+                        let cancelled = move || guide.load(std::sync::atomic::Ordering::SeqCst) != generation;
+                        let wait_email = email.clone();
+                        let signed = tauri::async_runtime::spawn_blocking(move || desktop_apps::wait_for_gemini(&wait_email, &cancelled))
+                            .await
+                            .unwrap_or(false);
+                        if signed {
+                            let save_email = email;
+                            let _ = tauri::async_runtime::spawn_blocking(move || desktop_apps::save_antigravity_snapshot(&save_email)).await;
+                            let lang = crate::i18n::resolve(&watcher.state::<AppState>().settings.lock().unwrap().language);
+                            let _ = crate::notify::notify(
+                                watcher.clone(),
+                                crate::i18n::t(&lang, "desktopGuideDone", &[("app", "Antigravity"), ("name", &done_name)]),
+                                String::new(),
+                                None,
+                                None,
+                            );
+                            do_refresh(&watcher).await;
+                        }
+                    });
+                    DesktopSwitch::SignedOut { expected: name }
                 }
-            });
-            DesktopSwitch::Guided { expected: name }
+                Err(_) => {
+                    let _ = desktop_apps::open_gemini();
+                    let _ = crate::notify::notify(
+                        app.clone(),
+                        crate::i18n::t(&lang, "desktopGuideTitle", &[("app", "Antigravity"), ("name", &name)]),
+                        crate::i18n::t(&lang, "desktopGuideBody", &[("app", "Antigravity"), ("name", &name)]),
+                        None,
+                        None,
+                    );
+                    DesktopSwitch::Guided { expected: name }
+                }
+            }
         }
     }
 }

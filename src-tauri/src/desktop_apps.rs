@@ -304,19 +304,69 @@ pub enum DesktopSwitch {
     /// SlopBar signed Claude Desktop out, cleared its auth session (preserving MCP config), and
     /// relaunched it to trigger re-auth as `expected`, watching for it to sign in.
     SignedOut { expected: String },
+    /// SlopBar saved the outgoing desktop session and restored a saved session snapshot for
+    /// `expected`, relaunching already signed in (zero manual auth).
+    Restored { expected: String },
 }
 
-/// Removes only authentication/session keys (`lastKnownAccountUuid` and `oauth:*`) from Claude
-/// Desktop's `config.json` text. Returns `Some(updated)` only when at least one key was removed.
-/// Never logs or returns secret values.
-pub fn strip_claude_auth_keys(text: &str) -> Option<String> {
+const SESSION_RELS: [&str; 8] = [
+    "Network/Cookies",
+    "Network/Cookies-journal",
+    "Cookies",
+    "Cookies-journal",
+    "Local Storage",
+    "Session Storage",
+    "IndexedDB",
+    "WebStorage",
+];
+
+fn is_claude_auth_key(k: &str) -> bool {
+    k == "lastKnownAccountUuid" || k.starts_with("oauth:")
+}
+
+fn is_antigravity_auth_key(k: &str) -> bool {
+    k == "agy.onboarding.lastLoginUsername" || k.starts_with("oauth:") || k.starts_with("auth:")
+}
+
+fn valid_claude_uuid(uuid: &str) -> bool {
+    let u = uuid.trim();
+    !u.is_empty() && u.len() <= 64 && u.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
+}
+
+fn antigravity_key(email: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(email.trim().to_ascii_lowercase().as_bytes());
+    format!("{:x}", h.finalize())
+}
+
+fn extract_auth_keys(text: &str, is_auth: fn(&str) -> bool) -> Option<serde_json::Map<String, serde_json::Value>> {
+    let value: serde_json::Value = serde_json::from_str(text).ok()?;
+    let obj = value.as_object()?;
+    let out: serde_json::Map<String, serde_json::Value> = obj
+        .iter()
+        .filter(|(k, _)| is_auth(k.as_str()))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    (!out.is_empty()).then_some(out)
+}
+
+fn merge_auth_keys(text: Option<&str>, keys: &serde_json::Map<String, serde_json::Value>, is_auth: fn(&str) -> bool) -> Option<String> {
+    let mut value: serde_json::Value = text
+        .and_then(|t| serde_json::from_str(t).ok())
+        .unwrap_or_else(|| serde_json::Value::Object(serde_json::Map::new()));
+    let obj = value.as_object_mut()?;
+    obj.retain(|k, _| !is_auth(k.as_str()));
+    for (k, v) in keys {
+        obj.insert(k.clone(), v.clone());
+    }
+    serde_json::to_string_pretty(&value).ok()
+}
+
+fn strip_auth_keys(text: &str, is_auth: fn(&str) -> bool) -> Option<String> {
     let mut value: serde_json::Value = serde_json::from_str(text).ok()?;
     let obj = value.as_object_mut()?;
-    let to_remove: Vec<String> = obj
-        .keys()
-        .filter(|k| k.as_str() == "lastKnownAccountUuid" || k.starts_with("oauth:"))
-        .cloned()
-        .collect();
+    let to_remove: Vec<String> = obj.keys().filter(|k| is_auth(k.as_str())).cloned().collect();
     if to_remove.is_empty() {
         return None;
     }
@@ -326,58 +376,34 @@ pub fn strip_claude_auth_keys(text: &str) -> Option<String> {
     serde_json::to_string_pretty(&value).ok()
 }
 
-/// Classic and MSIX data directories where Claude Desktop stores `config.json` and Chromium
-/// session storage (roaming and local).
-fn claude_data_dirs() -> Vec<PathBuf> {
-    let mut out = vec![];
-    if let Some(roaming) = std::env::var_os("APPDATA") {
-        out.push(PathBuf::from(roaming).join("Claude"));
-    }
-    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-        let local = PathBuf::from(local);
-        out.push(local.join("Claude"));
-        let packages = local.join("Packages");
-        if let Ok(entries) = std::fs::read_dir(&packages) {
-            for e in entries.flatten() {
-                let name = e.file_name().to_string_lossy().to_string();
-                if name.starts_with("Claude_") {
-                    out.push(e.path().join("LocalCache").join("Roaming").join("Claude"));
-                    out.push(e.path().join("LocalCache").join("Local").join("Claude"));
-                }
-            }
-        }
-    }
-    out
+/// Removes only authentication/session keys (`lastKnownAccountUuid` and `oauth:*`) from Claude
+/// Desktop's `config.json` text. Returns `Some(updated)` only when at least one key was removed.
+/// Never logs or returns secret values.
+pub fn strip_claude_auth_keys(text: &str) -> Option<String> {
+    strip_auth_keys(text, is_claude_auth_key)
 }
 
-/// Clears Claude Desktop auth/session state inside `dir` while preserving `claude_desktop_config.json`
-/// and all non-auth keys in `config.json`. Missing files and folders are ignored.
-pub fn clear_claude_dir(dir: &std::path::Path) -> std::io::Result<()> {
-    if !dir.is_dir() {
-        return Ok(());
-    }
-    let config_path = dir.join("config.json");
-    if let Ok(text) = std::fs::read_to_string(&config_path) {
-        if let Some(updated) = strip_claude_auth_keys(&text) {
-            let tmp = dir.join(".config.json.slopbar-tmp");
-            std::fs::write(&tmp, updated)?;
-            if let Err(e) = std::fs::rename(&tmp, &config_path) {
-                let _ = std::fs::remove_file(&tmp);
-                return Err(e);
-            }
+fn copy_entry(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
+    if src.is_dir() {
+        std::fs::create_dir_all(dst)?;
+        for entry in std::fs::read_dir(src)? {
+            let entry = entry?;
+            let _ = copy_entry(&entry.path(), &dst.join(entry.file_name()));
         }
+        Ok(())
+    } else if src.is_file() {
+        if let Some(parent) = dst.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let _ = std::fs::copy(src, dst)?;
+        Ok(())
+    } else {
+        Ok(())
     }
-    // Chromium session & cookie stores only; never touch claude_desktop_config.json or logs.
-    for rel in [
-        "Network/Cookies",
-        "Network/Cookies-journal",
-        "Cookies",
-        "Cookies-journal",
-        "Local Storage",
-        "Session Storage",
-        "IndexedDB",
-        "WebStorage",
-    ] {
+}
+
+fn clear_session_entries(dir: &std::path::Path) {
+    for rel in SESSION_RELS {
         let path = dir.join(rel);
         if path.is_dir() {
             let _ = std::fs::remove_dir_all(&path);
@@ -385,7 +411,303 @@ pub fn clear_claude_dir(dir: &std::path::Path) -> std::io::Result<()> {
             let _ = std::fs::remove_file(&path);
         }
     }
+}
+
+fn clear_app_dir(dir: &std::path::Path, config_name: &str, is_auth: fn(&str) -> bool) -> std::io::Result<()> {
+    if !dir.is_dir() {
+        return Ok(());
+    }
+    let config_path = dir.join(config_name);
+    if let Ok(text) = std::fs::read_to_string(&config_path) {
+        if let Some(updated) = strip_auth_keys(&text, is_auth) {
+            let tmp = dir.join(format!(".{config_name}.slopbar-tmp"));
+            std::fs::write(&tmp, updated)?;
+            if let Err(e) = std::fs::rename(&tmp, &config_path) {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e);
+            }
+        }
+    }
+    clear_session_entries(dir);
     Ok(())
+}
+
+/// Snapshots auth keys (DPAPI-encrypted) and Chromium session storage from `data_dir` into
+/// `snap_dir`. Never touches unrelated config files (like `claude_desktop_config.json`).
+fn save_dir_snapshot(data_dir: &std::path::Path, snap_dir: &std::path::Path, config_name: &str, is_auth: fn(&str) -> bool) -> std::io::Result<bool> {
+    if !data_dir.is_dir() {
+        return Ok(false);
+    }
+    let mut saved_any = false;
+    let config_path = data_dir.join(config_name);
+    if let Ok(text) = std::fs::read_to_string(&config_path) {
+        if let Some(keys) = extract_auth_keys(&text, is_auth) {
+            std::fs::create_dir_all(snap_dir)?;
+            let bytes = serde_json::to_vec(&serde_json::Value::Object(keys))
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+            crate::private_store::save_secret(&snap_dir.join("auth.bin"), &bytes)?;
+            saved_any = true;
+        }
+    }
+    let session_root = snap_dir.join("session");
+    for rel in SESSION_RELS {
+        let src = data_dir.join(rel);
+        if src.exists() {
+            let _ = std::fs::create_dir_all(&session_root);
+            let dst = session_root.join(rel);
+            if copy_entry(&src, &dst).is_ok() {
+                saved_any = true;
+            }
+        }
+    }
+    Ok(saved_any)
+}
+
+/// Restores a saved snapshot from `snap_dir` into `data_dir`. Returns `Ok(false)` when no
+/// snapshot exists. Preserves all non-auth keys in `config_name` and never touches MCP config.
+fn restore_dir_snapshot(data_dir: &std::path::Path, snap_dir: &std::path::Path, config_name: &str, is_auth: fn(&str) -> bool) -> std::io::Result<bool> {
+    if !snap_dir.is_dir() {
+        return Ok(false);
+    }
+    let auth_path = snap_dir.join("auth.bin");
+    let has_auth = auth_path.is_file();
+    let session_root = snap_dir.join("session");
+    let has_session = session_root.is_dir();
+    if !has_auth && !has_session {
+        return Ok(false);
+    }
+    std::fs::create_dir_all(data_dir)?;
+    if has_session {
+        clear_session_entries(data_dir);
+        for rel in SESSION_RELS {
+            let src = session_root.join(rel);
+            if src.exists() {
+                let _ = copy_entry(&src, &data_dir.join(rel));
+            }
+        }
+    }
+    if has_auth {
+        let bytes = crate::private_store::load_secret(&auth_path)?;
+        let keys: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(&bytes)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        let config_path = data_dir.join(config_name);
+        let existing = std::fs::read_to_string(&config_path).ok();
+        if let Some(updated) = merge_auth_keys(existing.as_deref(), &keys, is_auth) {
+            let tmp = data_dir.join(format!(".{config_name}.slopbar-tmp"));
+            std::fs::write(&tmp, updated)?;
+            if let Err(e) = std::fs::rename(&tmp, &config_path) {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e);
+            }
+        }
+    }
+    Ok(true)
+}
+
+fn sessions_root(app: &str) -> Option<PathBuf> {
+    crate::settings::app_dir().map(|d| d.join("desktop-sessions").join(app))
+}
+
+fn claude_data_dir_entries() -> Vec<(String, PathBuf)> {
+    let mut out = vec![];
+    if let Some(roaming) = std::env::var_os("APPDATA") {
+        out.push(("classic-roaming".into(), PathBuf::from(roaming).join("Claude")));
+    }
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        let local = PathBuf::from(local);
+        out.push(("classic-local".into(), local.join("Claude")));
+        let packages = local.join("Packages");
+        if let Ok(entries) = std::fs::read_dir(&packages) {
+            for e in entries.flatten() {
+                let name = e.file_name().to_string_lossy().to_string();
+                if name.starts_with("Claude_") {
+                    out.push((format!("msix-roaming-{name}"), e.path().join("LocalCache").join("Roaming").join("Claude")));
+                    out.push((format!("msix-local-{name}"), e.path().join("LocalCache").join("Local").join("Claude")));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn antigravity_data_dir_entries() -> Vec<(String, PathBuf)> {
+    let mut out = vec![];
+    if let Some(roaming) = std::env::var_os("APPDATA") {
+        out.push(("classic-roaming".into(), PathBuf::from(roaming).join("Antigravity")));
+    }
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        out.push(("classic-local".into(), PathBuf::from(local).join("Antigravity")));
+    }
+    out
+}
+
+/// Clears Claude Desktop auth/session state inside `dir` while preserving `claude_desktop_config.json`
+/// and all non-auth keys in `config.json`. Missing files and folders are ignored.
+pub fn clear_claude_dir(dir: &std::path::Path) -> std::io::Result<()> {
+    clear_app_dir(dir, "config.json", is_claude_auth_key)
+}
+
+/// Saves the current Claude Desktop session snapshot for `uuid` (local DPAPI-encrypted).
+pub fn save_claude_snapshot(uuid: &str) -> std::io::Result<bool> {
+    if !cfg!(windows) || !valid_claude_uuid(uuid) {
+        return Ok(false);
+    }
+    let Some(root) = sessions_root("claude") else { return Ok(false) };
+    let base = root.join(uuid.trim());
+    let mut saved = false;
+    for (slot, dir) in claude_data_dir_entries() {
+        if save_dir_snapshot(&dir, &base.join(slot), "config.json", is_claude_auth_key)? {
+            saved = true;
+        }
+    }
+    Ok(saved)
+}
+
+/// Saves the outgoing Claude Desktop account snapshot, restores `target_uuid`'s snapshot if one
+/// exists (auto-switch with zero manual auth), or clears auth/session state for first-time login,
+/// then relaunches Claude Desktop. Returns `Ok(true)` when a saved session was restored.
+pub fn switch_claude_account(target_uuid: &str) -> std::io::Result<bool> {
+    #[cfg(windows)]
+    {
+        if !valid_claude_uuid(target_uuid) {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid claude uuid"));
+        }
+        let current = read_claude().and_then(|s| match s {
+            Signed::ClaudeAccount(u) => Some(u),
+            _ => None,
+        });
+        let _ = stop_claude();
+        if let Some(cur) = current {
+            if valid_claude_uuid(&cur) {
+                let _ = save_claude_snapshot(&cur);
+            }
+        }
+        let entries = claude_data_dir_entries();
+        let mut restored = false;
+        if let Some(root) = sessions_root("claude") {
+            let base = root.join(target_uuid.trim());
+            if base.is_dir() {
+                for (slot, dir) in &entries {
+                    if restore_dir_snapshot(dir, &base.join(slot), "config.json", is_claude_auth_key)? {
+                        restored = true;
+                    }
+                }
+            }
+        }
+        if !restored {
+            let mut last_err = None;
+            for (_, dir) in &entries {
+                if let Err(e) = clear_claude_dir(dir) {
+                    last_err = Some(e);
+                }
+            }
+            let open = open_claude();
+            if let Some(err) = last_err {
+                return Err(err);
+            }
+            open?;
+            return Ok(false);
+        }
+        open_claude()?;
+        Ok(true)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = target_uuid;
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+}
+
+/// Stops running Antigravity Desktop GUI processes (never touches `agy.exe` CLI).
+#[cfg(windows)]
+fn stop_antigravity() -> bool {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let script = r#"
+$procs = Get-CimInstance Win32_Process -Filter "Name='Antigravity.exe' OR Name='antigravity.exe'" | Where-Object {
+    $_.ExecutablePath -and $_.ExecutablePath -notmatch '\\agy\.exe$'
+}
+if (-not $procs) { exit 0 }
+foreach ($p in $procs) {
+    $gp = Get-Process -Id $p.ProcessId -ErrorAction SilentlyContinue
+    if ($gp) { [void]$gp.CloseMainWindow() }
+}
+Start-Sleep -Milliseconds 1200
+foreach ($p in $procs) {
+    Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue
+}
+for ($i = 0; $i -lt 10; $i++) {
+    $alive = $procs | Where-Object { Get-Process -Id $_.ProcessId -ErrorAction SilentlyContinue }
+    if (-not $alive) { break }
+    Start-Sleep -Milliseconds 200
+}
+Write-Output 'stopped'
+"#;
+    std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", script])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).contains("stopped"))
+        .unwrap_or(false)
+}
+
+/// Saves the current Antigravity Desktop session snapshot for `email` (local DPAPI-encrypted).
+pub fn save_antigravity_snapshot(email: &str) -> std::io::Result<bool> {
+    if !cfg!(windows) || email.trim().is_empty() {
+        return Ok(false);
+    }
+    let Some(root) = sessions_root("antigravity") else { return Ok(false) };
+    let base = root.join(antigravity_key(email));
+    let mut saved = false;
+    for (slot, dir) in antigravity_data_dir_entries() {
+        if save_dir_snapshot(&dir, &base.join(slot), "app_storage.json", is_antigravity_auth_key)? {
+            saved = true;
+        }
+    }
+    Ok(saved)
+}
+
+/// Saves the outgoing Antigravity Desktop account snapshot, restores `target_email`'s snapshot
+/// if one exists (auto-switch with zero manual auth), or clears auth/session state for first-time
+/// login, then relaunches Antigravity. Returns `Ok(true)` when a saved session was restored.
+pub fn switch_antigravity_account(target_email: &str) -> std::io::Result<bool> {
+    #[cfg(windows)]
+    {
+        if target_email.trim().is_empty() {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid antigravity email"));
+        }
+        let current = read_antigravity_email();
+        let _ = stop_antigravity();
+        if let Some(cur) = current {
+            let _ = save_antigravity_snapshot(&cur);
+        }
+        let entries = antigravity_data_dir_entries();
+        let mut restored = false;
+        if let Some(root) = sessions_root("antigravity") {
+            let base = root.join(antigravity_key(target_email));
+            if base.is_dir() {
+                for (slot, dir) in &entries {
+                    if restore_dir_snapshot(dir, &base.join(slot), "app_storage.json", is_antigravity_auth_key)? {
+                        restored = true;
+                    }
+                }
+            }
+        }
+        if !restored {
+            for (_, dir) in &entries {
+                let _ = clear_app_dir(dir, "app_storage.json", is_antigravity_auth_key);
+            }
+            open_gemini()?;
+            return Ok(false);
+        }
+        open_gemini()?;
+        Ok(true)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = target_email;
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
 }
 
 /// Stops running Claude Desktop GUI processes (matching its install paths so the standalone
@@ -433,7 +755,7 @@ pub fn sign_out_claude() -> std::io::Result<()> {
     {
         let _ = stop_claude();
         let mut last_err = None;
-        for dir in claude_data_dirs() {
+        for (_, dir) in claude_data_dir_entries() {
             if let Err(e) = clear_claude_dir(&dir) {
                 last_err = Some(e);
             }
@@ -835,5 +1157,45 @@ mod tests {
         assert!(cfg.get("oauth:x").is_none());
         assert_eq!(cfg["keep"], true);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn round_trips_claude_and_antigravity_session_snapshots() {
+        let root = std::env::temp_dir().join(format!("slopbar-snap-rt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let data = root.join("live");
+        let snap_a = root.join("snap_a");
+        std::fs::create_dir_all(data.join("Network")).unwrap();
+        std::fs::write(data.join("config.json"), r#"{"lastKnownAccountUuid":"uuid-a","oauth:tokenCache":"tok-a","theme":"dark"}"#).unwrap();
+        std::fs::write(data.join("claude_desktop_config.json"), r#"{"mcpServers":{"keep":{}}}"#).unwrap();
+        std::fs::write(data.join("Network/Cookies"), "cookies-a").unwrap();
+
+        assert!(save_dir_snapshot(&data, &snap_a, "config.json", is_claude_auth_key).unwrap());
+        clear_claude_dir(&data).unwrap();
+        std::fs::write(data.join("config.json"), r#"{"lastKnownAccountUuid":"uuid-b","oauth:tokenCache":"tok-b","theme":"light"}"#).unwrap();
+        std::fs::write(data.join("Network/Cookies"), "cookies-b").unwrap();
+
+        assert!(restore_dir_snapshot(&data, &snap_a, "config.json", is_claude_auth_key).unwrap());
+        let cfg: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(data.join("config.json")).unwrap()).unwrap();
+        assert_eq!(cfg["lastKnownAccountUuid"], "uuid-a");
+        assert_eq!(cfg["oauth:tokenCache"], "tok-a");
+        assert_eq!(cfg["theme"], "light", "non-auth keys stay intact");
+        assert_eq!(std::fs::read_to_string(data.join("Network/Cookies")).unwrap(), "cookies-a");
+        assert_eq!(std::fs::read_to_string(data.join("claude_desktop_config.json")).unwrap(), r#"{"mcpServers":{"keep":{}}}"#);
+
+        // Antigravity round-trip
+        let agy_live = root.join("agy-live");
+        let agy_snap = root.join("agy-snap");
+        std::fs::create_dir_all(agy_live.join("Local Storage")).unwrap();
+        std::fs::write(agy_live.join("app_storage.json"), r#"{"agy.onboarding.lastLoginUsername":"a@example.invalid","theme":"dark"}"#).unwrap();
+        std::fs::write(agy_live.join("Local Storage/state"), "agy-a").unwrap();
+        assert!(save_dir_snapshot(&agy_live, &agy_snap, "app_storage.json", is_antigravity_auth_key).unwrap());
+        clear_app_dir(&agy_live, "app_storage.json", is_antigravity_auth_key).unwrap();
+        assert!(restore_dir_snapshot(&agy_live, &agy_snap, "app_storage.json", is_antigravity_auth_key).unwrap());
+        let acfg: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(agy_live.join("app_storage.json")).unwrap()).unwrap();
+        assert_eq!(acfg["agy.onboarding.lastLoginUsername"], "a@example.invalid");
+        assert_eq!(std::fs::read_to_string(agy_live.join("Local Storage/state")).unwrap(), "agy-a");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
