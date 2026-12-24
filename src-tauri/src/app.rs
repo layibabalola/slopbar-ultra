@@ -725,9 +725,16 @@ async fn switch_desktop(app: &AppHandle, provider: Provider, id: &str, generatio
         None if provider == Provider::Codex && apps.codex_elsewhere => DesktopSwitch::SignInRequired,
         None => DesktopSwitch::NotInstalled,
         Some(Signed::SharesCli | Signed::ChatGptEmail(_)) => {
-            let _ = crate::notify::notify(app.clone(), crate::i18n::t(&lang, "codexRestartTitle", &[("name", &name)]),
-                crate::i18n::t(&lang, "codexRestartBody", &[("name", &name)]), None, None);
-            DesktopSwitch::Shared
+            let restarted = tauri::async_runtime::spawn_blocking(desktop_apps::restart_codex)
+                .await
+                .unwrap_or(false);
+            if restarted {
+                DesktopSwitch::Restarted
+            } else {
+                let _ = crate::notify::notify(app.clone(), crate::i18n::t(&lang, "codexRestartTitle", &[("name", &name)]),
+                    crate::i18n::t(&lang, "codexRestartBody", &[("name", &name)]), None, None);
+                DesktopSwitch::Shared
+            }
         }
         Some(Signed::ClaudeAccount(current)) => {
             let Some(uuid) = id.split(':').next().filter(|u| !id.starts_with("token:") && !u.is_empty()).map(String::from) else {
@@ -736,7 +743,13 @@ async fn switch_desktop(app: &AppHandle, provider: Provider, id: &str, generatio
             if *current == uuid {
                 return DesktopSwitch::Already;
             }
-            let _ = desktop_apps::open_claude();
+            let signed_out = tauri::async_runtime::spawn_blocking(desktop_apps::sign_out_claude)
+                .await
+                .map(|r| r.is_ok())
+                .unwrap_or(false);
+            if !signed_out {
+                let _ = desktop_apps::open_claude();
+            }
             let _ = crate::notify::notify(app.clone(), crate::i18n::t(&lang, "desktopGuideTitle", &[("app", "Claude Desktop"), ("name", &name)]),
                 crate::i18n::t(&lang, "desktopGuideBody", &[("app", "Claude Desktop"), ("name", &name)]), None, None);
             let (watcher, done_name) = (app.clone(), name.clone());
@@ -750,7 +763,11 @@ async fn switch_desktop(app: &AppHandle, provider: Provider, id: &str, generatio
                     do_refresh(&watcher).await;
                 }
             });
-            DesktopSwitch::Guided { expected: name }
+            if signed_out {
+                DesktopSwitch::SignedOut { expected: name }
+            } else {
+                DesktopSwitch::Guided { expected: name }
+            }
         }
         Some(Signed::GeminiEmail(current)) => {
             let target_email = app
@@ -1342,8 +1359,92 @@ fn watch_use(app: AppHandle, id: String, stamp: Instant, mut check: accounts::Sw
     });
 }
 
+/// Whether switching to `(provider, id)` requires a fresh CLI sign-in because the saved login
+/// is missing from the vault, has expired (`cli_ends_at <= now`), or was rejected by the provider.
+fn needs_cli_reauth(app: &AppHandle, provider: Provider, id: &str) -> (bool, bool, Option<String>) {
+    let in_vault = accounts::load_slots().iter().any(|s| s.provider == provider && s.id == id);
+    let snapshot = app.state::<AppState>().snapshot.lock().unwrap().clone();
+    let acct = snapshot.accounts.iter().find(|a| a.provider == provider && a.id == id);
+    let email = acct.and_then(|a| a.email.clone());
+    let expired_or_rejected = acct.is_some_and(|a| {
+        a.cli_rejected || a.cli_ends_at.is_some_and(|t| t <= chrono::Utc::now())
+    });
+    (!in_vault || expired_or_rejected, in_vault, email)
+}
+
+/// Logs out the current CLI account (after capturing refreshed tokens), starts the CLI sign-in
+/// flow for `(provider, id)` with email prefill, and automatically switches the CLI once that
+/// sign-in completes. For Claude, Claude Desktop is signed out right away so both re-auth flows
+/// can happen together; for Codex, the desktop app shares `~/.codex/auth.json` so it is restarted
+/// once after the new login is saved and switched (respecting `settings.switch_desktop`).
+async fn reauth_and_switch(app: AppHandle, provider: Provider, id: String, in_vault: bool, email: Option<String>) -> Result<(), String> {
+    {
+        let ops = &app.state::<AppState>().account_operations;
+        if ops.busy(monitoring::SIGN_IN)
+            || ops.busy(&format!("{}:add-account", provider.name()))
+            || ops.busy(&format!("{}:{id}", provider.name()))
+        {
+            return Err("monitor_sign_in_busy".into());
+        }
+    }
+    let found = app.state::<AppState>().sources.lock().unwrap().clone();
+    let _ = tauri::async_runtime::spawn_blocking(move || accounts::logout(&found, provider))
+        .await
+        .map_err(|e| e.to_string())??;
+    if provider == Provider::Claude {
+        let generation = desktop_guide(provider).fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        switch_desktop(&app, provider, &id, generation, true).await;
+    }
+    let step = bulk::Step {
+        kind: if in_vault { bulk::Kind::Renew } else { bulk::Kind::Add },
+        target: bulk::Target {
+            provider,
+            id: id.clone(),
+            account: account_label(&app, provider, &id),
+            ended: None,
+        },
+        email,
+        machine: None,
+    };
+    let opens = Opens::own(&app);
+    tauri::async_runtime::spawn(async move {
+        let saved = add_expected(&app, &step, &opens).await;
+        drop(opens);
+        match saved {
+            Ok(true) => {
+                if let Err(err) = switch_to(&app, provider, id.clone(), SwitchOrigin::Use).await {
+                    let _ = crate::notify::notify(app.clone(), format!("Could not switch {} CLI", provider.key()), err, None, None);
+                } else if provider == Provider::Codex {
+                    let generation = desktop_guide(provider).fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                    switch_desktop(&app, provider, &id, generation, true).await;
+                }
+                do_refresh(&app).await;
+            }
+            Ok(false) => {
+                let _ = crate::notify::notify(app.clone(), "CLI sign-in was not applied".to_string(), "The account changed or was removed before sign-in finished.".into(), None, None);
+                do_refresh(&app).await;
+            }
+            Err(err) => {
+                let _ = crate::notify::notify(app.clone(), "CLI sign-in did not complete".to_string(), err, None, None);
+                do_refresh(&app).await;
+            }
+        }
+    });
+    Ok(())
+}
+
 #[tauri::command]
 async fn switch_account(app: AppHandle, provider: Provider, id: String) -> Result<serde_json::Value, String> {
+    if !id.starts_with("antigravity:") {
+        let (reauth, in_vault, email) = needs_cli_reauth(&app, provider, &id);
+        if reauth {
+            reauth_and_switch(app.clone(), provider, id, in_vault, email).await?;
+            let snapshot = do_refresh(&app).await;
+            let mut result = serde_json::to_value(snapshot).map_err(|e| e.to_string())?;
+            result["reauth_started"] = serde_json::json!(true);
+            return Ok(result);
+        }
+    }
     agent_switch(&app, provider, id, true).await
 }
 
@@ -5906,8 +6007,9 @@ mod sign_in_tests {
         assert_eq!(count(readiness, "pairing::assess("), 1, "readiness assesses once, with the sign-in window it read\n{readiness}");
         assert!(matches!((find(readiness, report), find(readiness, assessed)), (Some(read), Some(assess)) if read < assess),
             "readiness assesses with the sign-in window it read, which says whether this computer's own sign-ins need Edge or Chrome\n{readiness}");
-        // A window of its own only outside a run: Add account's, and a monitoring sign-in's given none.
-        assert_eq!(places(&code, "Opens::own(").len(), 2, "Opens::own is called only by Add account and by a monitoring sign-in given no window");
+        // A window of its own only outside a run: Add account's, a monitoring sign-in's given none,
+        // and Use re-authenticating a missing/expired CLI sign-in.
+        assert_eq!(places(&code, "Opens::own(").len(), 3, "Opens::own is called only by Add account, a monitoring sign-in given no window, and reauth_and_switch");
         let add = function(&code, "app.rs", "async fn start_add_account(", T);
         assert!(has(add, "let opens = Opens::own(&app);"), "{add}");
         let monitoring = function(&code, "app.rs", "async fn start_monitoring_login(", T);

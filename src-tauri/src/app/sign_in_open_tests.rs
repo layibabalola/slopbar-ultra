@@ -20,9 +20,10 @@ const OPENERS: [(&str, &[&str]); 3] = [
     // "Add account": Settings' (`add_account`) and an agent's (the door's AddAccount, `door_call`).
     ("start_add_account", &["add_account", "door_call"]),
     // "Sign in all accounts" signing a restored account in again (`run_sign_ins` and its
-    // simultaneous Gemini wave helper `local_wave_step`), and the same sign-in completed in
-    // another computer's browser (`relay_start`).
-    ("add_expected", &["local_wave_step", "relay_start", "run_sign_ins"]),
+    // simultaneous Gemini wave helper `local_wave_step`), the same sign-in completed in
+    // another computer's browser (`relay_start`), and Use re-authenticating a missing/expired
+    // CLI sign-in (`reauth_and_switch`).
+    ("add_expected", &["local_wave_step", "reauth_and_switch", "relay_start", "run_sign_ins"]),
     // Connect monitoring: the user's or an agent's (`connect_monitoring`), "Connect monitoring for
     // all" and "Sign in all accounts" (`run_sign_ins`, `local_wave_step`), the automatic one
     // (`auto_connect_tick`), and one completed in another computer's browser (`relay_start`).
