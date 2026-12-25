@@ -312,6 +312,9 @@ pub struct Settings {
     /// SlopBar Ultra's watchdog: a scheduled task starts SlopBar again within 5 minutes when it
     /// stopped for any reason but a Quit from its menu (see `keep_running`). Off removes the task.
     pub keep_running: bool,
+    /// Optional per-machine account allowlist (`"<provider>:<id>"` entries). When empty, every
+    /// known account is included in bulk sign-ins and fleet auth checks.
+    pub assigned_accounts: Vec<String>,
 }
 
 /// How the flyout orders each provider's accounts (Settings > General). They stay grouped by
@@ -448,6 +451,7 @@ impl Default for Settings {
             desktop: DesktopPreferences::default(),
             sharing_open_browser: true,
             keep_running: true,
+            assigned_accounts: Vec::new(),
         }
     }
 }
@@ -511,7 +515,7 @@ pub const LANGUAGES: [&str; 11] = ["auto", "en", "pt", "es", "fr", "de", "it", "
 /// Settings an agent may change; `last_version` is the app's own bookkeeping.
 /// `project_pins` has its own operations (see `pins`). update_settings' schema offers exactly
 /// these (`mcp::settings_patch_schema`), and run_on_machine some of them (`pairing::REMOTE_SETTINGS`).
-pub(crate) const PATCHABLE: [&str; 39] = ["rotate_at", "rotate_grace_minutes", "refresh_minutes", "providers", "language", "launch_at_login", "auto_update", "aliases", "balancer", "notifications", "subscriptions", "presence_folder", "presence_remote", "web_use", "unexpected_min_rise", "crash_records", "auto_connect_monitoring", "auto_connect_new_accounts", "calendar", "switcher_hotkey", "compact_hotkey", "spend", "burn", "phone", "compact_flyout", "compact_suggested", "account_order", "onboarding_dismissed", "native_widget", "wsl_accounts", "signin_window", "account_roster", "share_readings", "claude_desktop", "gemini_desktop", "codex_restart_reminder", "codex_switch_after_use", "sharing_open_browser", "keep_running"];
+pub(crate) const PATCHABLE: [&str; 40] = ["rotate_at", "rotate_grace_minutes", "refresh_minutes", "providers", "language", "launch_at_login", "auto_update", "aliases", "balancer", "notifications", "subscriptions", "presence_folder", "presence_remote", "web_use", "unexpected_min_rise", "crash_records", "auto_connect_monitoring", "auto_connect_new_accounts", "calendar", "switcher_hotkey", "compact_hotkey", "spend", "burn", "phone", "compact_flyout", "compact_suggested", "account_order", "onboarding_dismissed", "native_widget", "wsl_accounts", "signin_window", "account_roster", "share_readings", "claude_desktop", "gemini_desktop", "codex_restart_reminder", "codex_switch_after_use", "sharing_open_browser", "keep_running", "assigned_accounts"];
 
 /// Modifier names a shortcut may use, as the Settings window writes them.
 const HOTKEY_MODIFIERS: [&str; 4] = ["Ctrl", "Alt", "Shift", "Win"];
@@ -697,6 +701,24 @@ pub fn patched(current: &Settings, patch: &serde_json::Value, updates_enabled: b
     }
     if next.unexpected_min_rise != current.unexpected_min_rise && !UNEXPECTED_MIN_RISE.contains(&next.unexpected_min_rise) {
         return Err(format!("unexpected_min_rise must be {}–{} points", UNEXPECTED_MIN_RISE.start(), UNEXPECTED_MIN_RISE.end()));
+    }
+    if next.assigned_accounts != current.assigned_accounts {
+        if next.assigned_accounts.len() > 256 {
+            return Err("assigned_accounts accepts at most 256 entries".into());
+        }
+        let mut cleaned = Vec::with_capacity(next.assigned_accounts.len());
+        for entry in &next.assigned_accounts {
+            let trimmed = entry.trim();
+            let valid = !trimmed.chars().any(char::is_control)
+                && trimmed.split_once(':').is_some_and(|(p, id)| ["claude", "codex", "gemini"].contains(&p) && !id.is_empty());
+            if !valid {
+                return Err(format!("assigned_accounts entries must be \"provider:account id\" (got {entry:?})"));
+            }
+            if !cleaned.iter().any(|existing: &String| existing == trimmed) {
+                cleaned.push(trimmed.to_string());
+            }
+        }
+        next.assigned_accounts = cleaned;
     }
     if next.burn != current.burn {
         let b = &next.burn;

@@ -2148,7 +2148,10 @@ async fn wait_for_sign_in_change(app: &AppHandle, revision: u64, wait: Duration)
 /// Queues a monitoring sign-in for every account that needs one (`bulk::needs_sign_in`: none yet,
 /// or one ended, refused or ending soon; see `run_sign_ins`). Returns the queued accounts.
 async fn connect_all(app: &AppHandle) -> Result<Vec<bulk::Target>, String> {
-    let groups = bulk::connect_plan(&app.state::<AppState>().snapshot.lock().unwrap());
+    let state = app.state::<AppState>();
+    let snapshot = state.snapshot.lock().unwrap().clone();
+    let assigned = state.settings.lock().unwrap().assigned_accounts.clone();
+    let groups = bulk::connect_plan_for(&snapshot, &assigned);
     let targets = groups.iter().flat_map(|g| g.steps.iter().map(|s| s.target.clone())).collect();
     run_sign_ins(app, groups, false, true, None)?;
     Ok(targets)
@@ -2185,7 +2188,8 @@ async fn retry_run(app: &AppHandle) -> Result<(), String> {
 fn sign_in_plan(app: &AppHandle, monitoring: bool) -> Vec<bulk::Group> {
     let state = app.state::<AppState>();
     let snapshot = state.snapshot.lock().unwrap().clone();
-    bulk::sign_in_plan(&snapshot, &pending_accounts(&state, &snapshot), monitoring)
+    let assigned = state.settings.lock().unwrap().assigned_accounts.clone();
+    bulk::sign_in_plan_for(&snapshot, &pending_accounts(&state, &snapshot), monitoring, &assigned)
 }
 
 /// Accounts to sign in here: those a restored backup named, and those other machines' rosters
@@ -3738,14 +3742,17 @@ async fn connect_monitoring_all(app: AppHandle) -> Result<Vec<bulk::Target>, Str
 fn bulk_status(state: tauri::State<AppState>) -> serde_json::Value {
     let snapshot = state.snapshot.lock().unwrap().clone();
     let settings = state.settings.lock().unwrap().clone();
+    let pending = pending_accounts(&state, &snapshot);
+    let now = chrono::Utc::now();
     serde_json::json!({
         // "Connect monitoring for all": accounts without monitoring, or whose sign-in ended,
         // was refused or ends soon.
         "to_connect": bulk::to_connect(&snapshot),
-        "lapsed": bulk::lapsed(&snapshot, &settings, chrono::Utc::now()),
+        "lapsed": bulk::lapsed(&snapshot, &settings, now),
         "connecting": state.bulk_connect.lock().unwrap().clone(),
         // "Sign in all accounts" with monitoring; without it, only the `add` and `renew` steps run.
-        "sign_in": bulk::sign_in_plan(&snapshot, &pending_accounts(&state, &snapshot), true),
+        "sign_in": bulk::sign_in_plan_for(&snapshot, &pending, true, &settings.assigned_accounts),
+        "auth_matrix": bulk::auth_matrix(&snapshot.accounts, &pending, &settings.assigned_accounts, now),
         "roster_waiting": roster_waiting(&state, &snapshot).len(),
         "signin_profiles": signin::count(),
         // Other computers "Sign in all your computers from here" can ask (see `relay`).

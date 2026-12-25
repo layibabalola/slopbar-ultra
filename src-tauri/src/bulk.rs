@@ -150,6 +150,146 @@ pub struct Group {
     pub steps: Vec<Step>,
 }
 
+/// Whether `(provider, id)` is assigned to this machine (`assigned` empty means all accounts).
+pub fn account_assigned(assigned: &[String], provider: Provider, id: &str) -> bool {
+    if assigned.is_empty() {
+        return true;
+    }
+    let key = format!("{}:{id}", provider.key());
+    assigned.iter().any(|entry| entry == &key)
+}
+
+/// Filters grouped sign-in steps down to accounts assigned to this machine.
+pub fn filter_assigned(groups: Vec<Group>, assigned: &[String]) -> Vec<Group> {
+    if assigned.is_empty() {
+        return groups;
+    }
+    groups
+        .into_iter()
+        .filter_map(|mut g| {
+            g.steps.retain(|s| account_assigned(assigned, s.target.provider, &s.target.id));
+            (!g.steps.is_empty()).then_some(g)
+        })
+        .collect()
+}
+
+/// `sign_in_plan` restricted to `assigned` accounts when non-empty.
+pub fn sign_in_plan_for(snapshot: &Snapshot, pending: &[Pending], monitoring: bool, assigned: &[String]) -> Vec<Group> {
+    filter_assigned(sign_in_plan(snapshot, pending, monitoring), assigned)
+}
+
+/// `connect_plan` restricted to `assigned` accounts when non-empty.
+pub fn connect_plan_for(snapshot: &Snapshot, assigned: &[String]) -> Vec<Group> {
+    filter_assigned(connect_plan(snapshot), assigned)
+}
+
+/// Per-account authentication state for the fleet auth matrix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthState {
+    Ok,
+    Expiring,
+    Ended,
+    Rejected,
+    Refused,
+    Covered,
+    Missing,
+    Unassigned,
+}
+
+/// One row of the local machine's auth matrix (including proactive 7-day active CLI expiry).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AuthRow {
+    pub provider: Provider,
+    pub id: String,
+    pub account: Option<String>,
+    pub assigned: bool,
+    pub active: bool,
+    pub cli_state: AuthState,
+    pub monitor_state: AuthState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cli_ends_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monitor_ends_at: Option<DateTime<Utc>>,
+    pub needs_renewal: bool,
+}
+
+/// Summarizes CLI and monitoring auth health for every known and pending account, marking
+/// assigned accounts expiring within `monitoring::RENEW_DAYS` (7 days) — including active CLI
+/// sign-ins — so renewals can be batched into one monthly sitting.
+pub fn auth_matrix(accounts: &[AccountUsage], pending: &[Pending], assigned: &[String], now: DateTime<Utc>) -> Vec<AuthRow> {
+    use crate::model::RenewalKind;
+    let renew_cutoff = now + chrono::Duration::days(crate::monitoring::RENEW_DAYS);
+    let mut rows = Vec::with_capacity(accounts.len() + pending.len());
+    for a in accounts {
+        let is_assigned = account_assigned(assigned, a.provider, &a.id);
+        let cli_state = if !is_assigned {
+            AuthState::Unassigned
+        } else if a.cli_rejected {
+            AuthState::Rejected
+        } else if let Some(at) = a.cli_ends_at {
+            if at <= now {
+                AuthState::Ended
+            } else if at <= renew_cutoff {
+                AuthState::Expiring
+            } else {
+                AuthState::Ok
+            }
+        } else {
+            AuthState::Ok
+        };
+        let monitor_state = if !is_assigned {
+            AuthState::Unassigned
+        } else if !a.monitor_connected {
+            if a.covered_by.is_some() { AuthState::Covered } else { AuthState::Missing }
+        } else {
+            match a.monitor_renewal {
+                Some(RenewalKind::Ended) => AuthState::Ended,
+                Some(RenewalKind::Refused) => AuthState::Refused,
+                Some(RenewalKind::Ending) => AuthState::Expiring,
+                None if a.monitor_ends_at.is_some_and(|at| at <= renew_cutoff) => AuthState::Expiring,
+                None => AuthState::Ok,
+            }
+        };
+        let needs_renewal = is_assigned && (
+            matches!(cli_state, AuthState::Expiring | AuthState::Ended | AuthState::Rejected | AuthState::Missing)
+                || matches!(monitor_state, AuthState::Expiring | AuthState::Ended | AuthState::Refused | AuthState::Missing)
+        );
+        rows.push(AuthRow {
+            provider: a.provider,
+            id: a.id.clone(),
+            account: a.alias.clone().or_else(|| a.email.clone()),
+            assigned: is_assigned,
+            active: a.active,
+            cli_state,
+            monitor_state,
+            cli_ends_at: a.cli_ends_at,
+            monitor_ends_at: a.monitor_ends_at,
+            needs_renewal,
+        });
+    }
+    for p in pending {
+        if accounts.iter().any(|a| a.provider == p.provider && a.id == p.id) {
+            continue;
+        }
+        let is_assigned = account_assigned(assigned, p.provider, &p.id);
+        let state = if is_assigned { AuthState::Missing } else { AuthState::Unassigned };
+        rows.push(AuthRow {
+            provider: p.provider,
+            id: p.id.clone(),
+            account: p.email.clone(),
+            assigned: is_assigned,
+            active: false,
+            cli_state: state,
+            monitor_state: state,
+            cli_ends_at: None,
+            monitor_ends_at: None,
+            needs_renewal: is_assigned,
+        });
+    }
+    rows
+}
+
 /// What "Sign in all accounts" does: every pending account signed in again, a new CLI sign-in for
 /// each account not in use whose saved one ended or ends soon (`needs_cli_sign_in`), and, with
 /// `monitoring`, a monitoring sign-in for each account that needs one (`needs_sign_in`: none yet,
@@ -442,6 +582,40 @@ mod tests {
         rejected.provider = Provider::Claude;
         rejected.active = true;
         assert!(!needs_cli_sign_in(&rejected));
+    }
+
+    #[test]
+    fn assigned_accounts_filter_plans_and_auth_matrix_flags_active_expiry() {
+        let now = Utc::now();
+        let mut active_expiring = account("active-exp", true, true);
+        active_expiring.cli_ends_at = Some(now + chrono::Duration::days(5));
+        let mut other = account("other", false, false);
+        other.provider = Provider::Codex;
+        let pending = vec![Pending { provider: Provider::Gemini, id: "gem-1".into(), email: Some("g@example.invalid".into()) }];
+        let snapshot = Snapshot { accounts: vec![active_expiring.clone(), other.clone()], updated_at: None };
+
+        let assigned = vec!["claude:active-exp".to_string()];
+        let plan = sign_in_plan_for(&snapshot, &pending, true, &assigned);
+        assert!(plan.is_empty(), "active account needs no queued step and unassigned accounts are filtered out");
+
+        let connect = connect_plan_for(&snapshot, &assigned);
+        assert!(connect.is_empty());
+
+        let matrix = auth_matrix(&snapshot.accounts, &pending, &assigned, now);
+        assert_eq!(matrix.len(), 3);
+        let claude = matrix.iter().find(|r| r.id == "active-exp").unwrap();
+        assert_eq!(claude.cli_state, AuthState::Expiring, "proactive 7-day notice applies to active CLI too");
+        assert!(claude.needs_renewal);
+        let codex = matrix.iter().find(|r| r.id == "other").unwrap();
+        assert_eq!(codex.cli_state, AuthState::Unassigned);
+        assert!(!codex.needs_renewal);
+        let gem = matrix.iter().find(|r| r.id == "gem-1").unwrap();
+        assert_eq!(gem.cli_state, AuthState::Unassigned);
+        assert!(!gem.needs_renewal);
+
+        let all_matrix = auth_matrix(&snapshot.accounts, &pending, &[], now);
+        assert_eq!(all_matrix.iter().find(|r| r.id == "other").unwrap().monitor_state, AuthState::Missing);
+        assert_eq!(all_matrix.iter().find(|r| r.id == "gem-1").unwrap().cli_state, AuthState::Missing);
     }
 
     #[test]
