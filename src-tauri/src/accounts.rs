@@ -160,17 +160,44 @@ impl Slot {
         }
     }
 
-    /// Whether the saved access token has certainly expired (Claude and Gemini record their expiry).
+    /// Whether the saved access token has certainly expired (Claude and Gemini record their expiry;
+    /// Codex stores a JWT whose `exp` claim is checked when present).
     pub fn expired(&self) -> bool {
+        self.expired_at(chrono::Utc::now())
+    }
+
+    pub(crate) fn expired_at(&self, now: chrono::DateTime<chrono::Utc>) -> bool {
         match self.provider {
             Provider::Claude => self.data["credentials"]["claudeAiOauth"]["expiresAt"]
                 .as_i64()
-                .is_some_and(|ms| ms < chrono::Utc::now().timestamp_millis()),
-            Provider::Codex => false,
+                .is_some_and(|ms| ms < now.timestamp_millis()),
+            Provider::Codex => self.data["auth"]["tokens"]["access_token"]
+                .as_str()
+                .and_then(jwt_claims)
+                .and_then(|c| c["exp"].as_i64())
+                .is_some_and(|exp| exp <= now.timestamp()),
             Provider::Gemini => self.data["oauth_creds"]["expiry_date"]
                 .as_i64()
-                .is_some_and(|ms| ms < chrono::Utc::now().timestamp_millis()),
+                .is_some_and(|ms| ms < now.timestamp_millis()),
         }
+    }
+
+    /// Whether a saved Claude CLI login would be reported signed out by `claude auth status --json`:
+    /// its `scopes` list is present without `user:inference`, or its access token expired with no
+    /// refresh token to renew it.
+    pub fn claude_login_invalid(&self, now_ms: i64) -> bool {
+        if self.provider != Provider::Claude {
+            return false;
+        }
+        let oauth = &self.data["credentials"]["claudeAiOauth"];
+        if let Some(scopes) = oauth.get("scopes").and_then(Value::as_array) {
+            if !scopes.iter().any(|s| s.as_str() == Some("user:inference")) {
+                return true;
+            }
+        }
+        let expired = oauth["expiresAt"].as_i64().is_some_and(|ms| ms < now_ms);
+        let has_refresh = oauth["refreshToken"].as_str().is_some_and(|s| !s.is_empty());
+        expired && !has_refresh
     }
 
     /// When this saved sign-in ends: the date the provider set when it was made, which renewing
@@ -2263,5 +2290,57 @@ mod profile_tests {
         assert!(cfg.get("oauthAccount").is_none());
         assert_eq!(cfg["theme"], "dark");
         assert!(!codex_dir.join("auth.json").exists());
+    }
+
+    #[test]
+    fn codex_jwt_expiry_and_claude_login_invalid_are_detected() {
+        let now = chrono::Utc::now();
+        let jwt = |exp: i64| {
+            let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .encode(json!({ "exp": exp }).to_string());
+            format!("h.{payload}.s")
+        };
+        let expired_codex = codex_slot(json!({
+            "tokens": { "access_token": jwt(now.timestamp() - 60) }
+        })).unwrap();
+        let fresh_codex = codex_slot(json!({
+            "tokens": { "access_token": jwt(now.timestamp() + 3600) }
+        })).unwrap();
+        let opaque_codex = codex_slot(json!({
+            "tokens": { "access_token": "synthetic-opaque" }
+        })).unwrap();
+        assert!(expired_codex.expired_at(now));
+        assert!(!fresh_codex.expired_at(now));
+        assert!(!opaque_codex.expired_at(now));
+
+        let now_ms = now.timestamp_millis();
+        let no_inference = claude_slot(json!({
+            "claudeAiOauth": {
+                "accessToken": "at",
+                "refreshToken": "rt",
+                "expiresAt": now_ms + 3_600_000,
+                "scopes": ["user:profile"]
+            }
+        }), None).unwrap();
+        assert!(no_inference.claude_login_invalid(now_ms));
+
+        let expired_no_rt = claude_slot(json!({
+            "claudeAiOauth": {
+                "accessToken": "at",
+                "expiresAt": now_ms - 1000,
+                "scopes": ["user:inference"]
+            }
+        }), None).unwrap();
+        assert!(expired_no_rt.claude_login_invalid(now_ms));
+
+        let expired_with_rt = claude_slot(json!({
+            "claudeAiOauth": {
+                "accessToken": "at",
+                "refreshToken": "rt",
+                "expiresAt": now_ms - 1000,
+                "scopes": ["user:inference"]
+            }
+        }), None).unwrap();
+        assert!(!expired_with_rt.claude_login_invalid(now_ms));
     }
 }

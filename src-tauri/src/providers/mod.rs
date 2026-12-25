@@ -183,7 +183,7 @@ pub async fn fetch_all(
             acc.stale = !entry.verified || entry.error.is_some();
             acc.error = entry.error.clone();
             acc.monitor_error = entry.monitor_error.clone();
-            acc.cli_rejected = cli_rejected(slot);
+            acc.cli_rejected = cli_rejected(slot) || slot.claude_login_invalid(now.timestamp_millis());
             if let Some(b) = &entry.billing { acc.billing = acc.billing.clone().overlay(b); }
             if let Some(p) = &acc.billing.plan_type { acc.plan = Some(p.clone()); }
             // The account record names the Pro tiers too, for when usage has not said.
@@ -273,11 +273,39 @@ pub(crate) fn billing_due(key: &str) -> bool {
 }
 
 /// CLI logins the provider rejected, per account: a fingerprint of the access token that got the
-/// 401. The account counts as rejected only while its saved login still has that token, so a
-/// renewal by the CLI clears it without another request.
+/// 401. Persisted under `cli-rejections.json` (hashes only, never tokens) so a restart does not
+/// erase the rejection. The account counts as rejected only while its saved login still has that
+/// token, so a renewal by the CLI clears it without another request.
+fn cli_rejections_path() -> Option<std::path::PathBuf> {
+    if cfg!(test) {
+        return None;
+    }
+    crate::settings::app_dir().map(|d| d.join("cli-rejections.json"))
+}
+
+fn load_cli_rejections(path: &std::path::Path) -> HashMap<String, u64> {
+    std::fs::read(path)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+fn save_cli_rejections(path: &std::path::Path, map: &HashMap<String, u64>) {
+    if map.is_empty() {
+        let _ = std::fs::remove_file(path);
+        return;
+    }
+    if let Ok(bytes) = serde_json::to_vec(map) {
+        let _ = crate::private_store::write(path, &bytes);
+    }
+}
+
 fn cli_rejections() -> &'static std::sync::Mutex<HashMap<String, u64>> {
     static REJECTED: std::sync::OnceLock<std::sync::Mutex<HashMap<String, u64>>> = std::sync::OnceLock::new();
-    REJECTED.get_or_init(Default::default)
+    REJECTED.get_or_init(|| {
+        let loaded = cli_rejections_path().map(|p| load_cli_rejections(&p)).unwrap_or_default();
+        std::sync::Mutex::new(loaded)
+    })
 }
 
 fn fingerprint(token: &str) -> u64 {
@@ -290,10 +318,19 @@ fn fingerprint(token: &str) -> u64 {
 /// Notes how a usage read with the CLI's own access token went.
 fn note_cli_login(slot: &Slot, token: &str, result: &Result<Fetched, String>) {
     let mut rejected = cli_rejections().lock().unwrap_or_else(|e| e.into_inner());
-    match result {
-        Err(e) if e == "token_invalid" => { rejected.insert(monitoring::key(slot), fingerprint(token)); }
-        Ok(_) => { rejected.remove(&monitoring::key(slot)); }
-        Err(_) => {}
+    let key = monitoring::key(slot);
+    let changed = match result {
+        Err(e) if e == "token_invalid" => {
+            let fp = fingerprint(token);
+            rejected.insert(key, fp) != Some(fp)
+        }
+        Ok(_) => rejected.remove(&key).is_some(),
+        Err(_) => false,
+    };
+    if changed {
+        if let Some(path) = cli_rejections_path() {
+            save_cli_rejections(&path, &rejected);
+        }
     }
 }
 
@@ -826,5 +863,35 @@ mod tests {
         assert_eq!(usage.0.lock().unwrap().as_slice(), ["gm-oauth-access", ""]);
         assert_eq!(live.windows[0].used_percent, 22.0);
         assert!(live.monitor_error.is_none(), "http_403 on consumer Antigravity without Code Assist project does not poison live agy usage");
+    }
+
+    #[test]
+    fn cli_rejections_round_trip_and_remove_when_empty() {
+        let dir = TempDir::new();
+        let path = dir.0.join("cli-rejections.json");
+        let mut map = HashMap::new();
+        map.insert("Codex:acct-1".to_string(), fingerprint("synth-token-1"));
+        save_cli_rejections(&path, &map);
+        assert!(path.is_file());
+        let loaded = load_cli_rejections(&path);
+        assert_eq!(loaded, map);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("synth-token-1"));
+        save_cli_rejections(&path, &HashMap::new());
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn claude_login_missing_inference_scope_sets_cli_rejected() {
+        let dir = TempDir::new();
+        let monitor = Monitor::new(dir.0.join("monitoring"));
+        let mut account = slot("broken:org", "at", "rt", (Utc::now() + chrono::Duration::hours(1)).timestamp_millis());
+        account.data["credentials"]["claudeAiOauth"]["scopes"] = serde_json::json!(["user:profile"]);
+        let mut entry = observed(10.0);
+        entry.blocked_until = Some(Utc::now() + chrono::Duration::hours(1));
+        let mut cache = Cache::new();
+        cache.insert(monitoring::key(&account), entry);
+        let results = fetch_all(&crate::net::builder().build().unwrap(), &[account], &Active::new(), &mut cache, &Settings::default(), &monitor).await;
+        assert!(results[0].cli_rejected);
     }
 }
