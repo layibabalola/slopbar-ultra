@@ -633,6 +633,17 @@ pub fn checks(inputs: &Inputs, now: DateTime<Utc>) -> Report {
         checks.push(check(format!("cli:{}:{}", a.provider.key(), a.id), status, format!("{}: CLI sign-in rejected", name(a)),
             format!("The provider no longer accepts the CLI's saved sign-in for this account. {how}"), Some(fix)));
     }
+    // Codex access tokens whose JWT `exp` has passed: `codex login status` only checks local
+    // file shape and stays green while live `codex exec` can fail with 401 / token_revoked.
+    for a in inputs.accounts.iter().filter(|a| a.active && a.cli_access_expired && !a.cli_rejected) {
+        checks.push(check(
+            format!("cli_expired:{}:{}", a.provider.key(), a.id),
+            Status::Warning,
+            format!("{}: CLI access token expired", name(a)),
+            "The active Codex CLI access token has expired. `codex login status` does not verify token expiry or refresh — run a live `codex` command or `codex login` to renew it.".to_string(),
+            Some(Fix::OpenSettings { page: "accounts" }),
+        ));
+    }
     checks.extend(cli_sign_ins(inputs.accounts, inputs.other_computers, now));
     if inputs.vault_plaintext > 0 {
         checks.push(check("vault", Status::Warning, "Saved sign-ins",
@@ -969,6 +980,24 @@ mod tests {
         assert_eq!((v.status, v.fix.clone()), (Status::Warning, Some(Fix::RestartApp)));
         assert!(v.reason.starts_with("2 "));
         assert_eq!((r.problems, r.warnings), (1, 1));
+    }
+
+    #[test]
+    fn expired_active_codex_cli_warns_without_duplicating_rejected() {
+        let mut case = Case::healthy();
+        case.accounts[0].provider = Provider::Codex;
+        case.accounts[0].active = true;
+        case.accounts[0].cli_access_expired = true;
+        let r = case.run();
+        let c = find(&r, "cli_expired:codex:a");
+        assert_eq!((c.status, c.fix.clone()), (Status::Warning, Some(Fix::OpenSettings { page: "accounts" })));
+        assert!(c.reason.contains("codex login"), "{}", c.reason);
+
+        // Once rejected, the Problem check takes over and the Warning check is suppressed.
+        case.accounts[0].cli_rejected = true;
+        let r2 = case.run();
+        assert!(r2.checks.iter().all(|c| c.id != "cli_expired:codex:a"));
+        assert_eq!(find(&r2, "cli:codex:a").status, Status::Problem);
     }
 
     #[test]
