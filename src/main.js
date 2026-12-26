@@ -320,6 +320,8 @@ function renderCompactList(snap) {
       : t("monitorMark");
     const monitorLabel = `${t(a.monitor_connected ? "monitorReconnect" : "monitorConnect")}: ${accountName(a)}`;
     const shownByMonitorMark = monitorMark && SIGN_IN_ERRORS.includes(a.error ?? a.monitor_error);
+    const antigravity = String(a.id ?? "").startsWith("antigravity:");
+    const cliNeedsReconnect = a.active && !antigravity && (a.cli_rejected || a.cli_access_expired);
     const activeCliProblem = a.active && a.cli_rejected
       ? t("cliRejected")
       : a.active && a.cli_access_expired
@@ -328,6 +330,14 @@ function renderCompactList(snap) {
     const problem = ((coveredMonitoring(a) && a.provider !== "gemini") || shownByMonitorMark ? "" : accountErrorText(PROVIDER_NAME[a.provider], a))
       || (cli?.ended ? cli.label : "")
       || activeCliProblem;
+    const problemAction = !problem ? ""
+      : (cliNeedsReconnect || (cli?.ended && !tokenOnly && !antigravity)) ? "reconnect-cli"
+      : (SIGN_IN_ERRORS.includes(monitorErr) || a.monitor_renewal === "ended" || a.monitor_renewal === "refused") ? "connect-monitoring"
+      : "open-settings";
+    const problemTitle = !problem ? ""
+      : problemAction === "reconnect-cli" ? `${problem} — ${t("reconnectCliHint")}`
+      : problemAction === "connect-monitoring" ? `${problem} — ${t(a.monitor_connected ? "monitorReconnect" : "monitorConnect")}`
+      : problem;
     const used = w ? `${Math.round(w.used_percent)}%` : "—";
     const usedText = w ? [`${windowLabel(w)}: ${used} ${t("used")}`, r.from].filter(Boolean).join(", ") : t("usageUnknown");
     const tip = accountTip(a, { sub: subs[key], trail: r.shared ? null : trails[key], creditAdvice: creditAdvice[key] });
@@ -339,7 +349,7 @@ function renderCompactList(snap) {
         <span class="provider-mark ${a.provider}" role="img" aria-label="${PROVIDER_NAME[a.provider]}">${MARK[a.provider]}</span>
         <span class="who"><span class="name">${esc(accountName(a))}</span>${where
           ? `<small class="where"><span class="glyph" aria-hidden="true">\uE977</span>${esc(where)}</small>` : ""}</span>
-        ${problem ? `<span class="problem" role="img" aria-label="${esc(problem)}">!</span>` : ""}
+        ${problem ? `<button type="button" class="problem${problemAction === "reconnect-cli" ? " cli-fix" : ""}" data-problem-action="${problemAction}" data-provider="${a.provider}" data-id="${esc(a.id)}" title="${esc(problemTitle)}" aria-label="${esc(problemTitle)}">!</button>` : ""}
         ${monitorMark ? `<button class="monitor mark${monitorNeedsReauth ? " renew" : ""}" data-provider="${a.provider}" data-id="${esc(a.id)}" title="${esc(monitorTitle)}" aria-label="${esc(monitorLabel)}">${MONITOR_OFF_ICON}</button>` : ""}
         ${overlapBadge(a)}
         ${sparkline(trails[key], { tooltip: false, silent: r.shared })}
@@ -396,6 +406,26 @@ function patch(container, html) {
 $accounts.addEventListener("click", async (e) => {
   // The rows just moved: this click was aimed at another account's row (see rowsMovedAt).
   if (performance.now() - rowsMovedAt < MOVED_CLICK_MS) return;
+  const problemBtn = e.target.closest("button.problem[data-problem-action]");
+  if (problemBtn) {
+    const action = problemBtn.dataset.problemAction;
+    const args = { provider: problemBtn.dataset.provider, id: problemBtn.dataset.id };
+    problemBtn.disabled = true;
+    try {
+      if (action === "reconnect-cli") {
+        const result = await invoke("reconnect_cli", args);
+        if (result?.accounts) render(result);
+        showToast(t("reconnectCliStarted"));
+      } else if (action === "connect-monitoring") {
+        await invoke("connect_monitoring", args);
+        showToast(t("monitorPending"));
+      } else {
+        await invoke("open_settings", { page: "health" });
+      }
+    } catch (err) { showToast(errorText(PROVIDER_NAME[problemBtn.dataset.provider], String(err))); }
+    finally { problemBtn.disabled = false; }
+    return;
+  }
   const reconnectCli = e.target.closest("button[data-reconnect-cli]");
   if (reconnectCli) {
     reconnectCli.disabled = true;

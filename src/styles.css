@@ -301,7 +301,10 @@ body.panel #accounts { flex: 1 1 auto; min-height: 0; overflow-y: auto; scrollba
   content: ""; position: absolute; inset: 0; margin: auto; width: 10px; height: 10px; border-radius: 50%;
   border: 1.5px solid var(--text-3); border-top-color: var(--text); animation: spin 0.7s linear infinite;
 }
-.acct.line .problem { color: var(--warn); font-weight: 700; padding: 0 2px; }
+.acct.line .problem { color: var(--warn); font-weight: 700; padding: 0 4px; border: 0; border-radius: 3px; background: none; font-family: inherit; font-size: inherit; line-height: inherit; cursor: pointer; }
+.acct.line .problem.cli-fix { color: var(--bad); }
+.acct.line .problem:hover, .acct.line .problem:focus-visible { background: var(--control-hover); }
+.acct.line .problem:disabled { opacity: 0.5; cursor: default; }
 .acct.line .monitor.mark { grid-area: monitor; display: inline-flex; align-items: center; margin: 0 0 0 6px; padding: 1px 3px; border: 0; border-radius: 3px; background: none; color: var(--text-3); cursor: pointer; }
 .acct.line .monitor.mark.renew { color: var(--warn); }
 .acct.line .monitor.mark:hover, .acct.line .monitor.mark:focus-visible { color: var(--text); background: var(--control-hover); }
