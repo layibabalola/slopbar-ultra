@@ -158,7 +158,7 @@ pub async fn fetch_all(
                 billing: slot.billing(),
                 remote: vec![], overlap: vec![], shared: None, covered_by: None,
                 used_outside: false,
-                runs_out_at: None, unexpected: None, cli_rejected: false, extra_usage: None, leased: None, desktop: false, seats: None, resets_withheld: false, resets_read_at: None, room_to_share: false,
+                runs_out_at: None, unexpected: None, cli_rejected: false, cli_access_expired: false, extra_usage: None, leased: None, desktop: false, seats: None, resets_withheld: false, resets_read_at: None, room_to_share: false,
                 // When the saved CLI sign-in ends, and whether it needs a new one while the
                 // account is not in use (the CLI manages the one in use).
                 cli_ends_at: slot.ends_at(),
@@ -184,6 +184,7 @@ pub async fn fetch_all(
             acc.error = entry.error.clone();
             acc.monitor_error = entry.monitor_error.clone();
             acc.cli_rejected = cli_rejected(slot) || slot.claude_login_invalid(now.timestamp_millis());
+            acc.cli_access_expired = slot.provider == Provider::Codex && slot.expired();
             if let Some(b) = &entry.billing { acc.billing = acc.billing.clone().overlay(b); }
             if let Some(p) = &acc.billing.plan_type { acc.plan = Some(p.clone()); }
             // The account record names the Pro tiers too, for when usage has not said.
@@ -893,5 +894,58 @@ mod tests {
         cache.insert(monitoring::key(&account), entry);
         let results = fetch_all(&crate::net::builder().build().unwrap(), &[account], &Active::new(), &mut cache, &Settings::default(), &monitor).await;
         assert!(results[0].cli_rejected);
+    }
+
+    fn codex_jwt(exp: i64) -> String {
+        use base64::Engine;
+        let header = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(r#"{"alg":"RS256"}"#);
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(format!(r#"{{"exp":{exp}}}"#));
+        format!("{header}.{payload}.sig")
+    }
+
+    fn codex_slot(id: &str, access_token: &str) -> Slot {
+        Slot {
+            provider: Provider::Codex,
+            id: id.into(),
+            email: Some(format!("{id}@example.invalid")),
+            plan: Some("pro".into()),
+            org: None,
+            data: serde_json::json!({
+                "auth": {
+                    "tokens": {
+                        "access_token": access_token,
+                        "refresh_token": "rt-synth",
+                        "account_id": id,
+                    }
+                }
+            }),
+        }
+    }
+
+    #[tokio::test]
+    async fn codex_expired_jwt_sets_cli_access_expired_even_when_monitoring_is_cached() {
+        let dir = TempDir::new();
+        let monitor = Monitor::new(dir.0.join("monitoring"));
+        let expired = codex_slot("acct-exp", &codex_jwt((Utc::now() - chrono::Duration::days(2)).timestamp()));
+        let mut entry = observed(5.0);
+        entry.blocked_until = Some(Utc::now() + chrono::Duration::hours(1));
+        let mut cache = Cache::new();
+        cache.insert(monitoring::key(&expired), entry);
+        let results = fetch_all(&crate::net::builder().build().unwrap(), &[expired], &Active::new(), &mut cache, &Settings::default(), &monitor).await;
+        assert!(results[0].cli_access_expired);
+        assert!(!results[0].cli_rejected);
+    }
+
+    #[tokio::test]
+    async fn codex_fresh_jwt_leaves_cli_access_expired_false() {
+        let dir = TempDir::new();
+        let monitor = Monitor::new(dir.0.join("monitoring"));
+        let fresh = codex_slot("acct-ok", &codex_jwt((Utc::now() + chrono::Duration::hours(2)).timestamp()));
+        let mut entry = observed(5.0);
+        entry.blocked_until = Some(Utc::now() + chrono::Duration::hours(1));
+        let mut cache = Cache::new();
+        cache.insert(monitoring::key(&fresh), entry);
+        let results = fetch_all(&crate::net::builder().build().unwrap(), &[fresh], &Active::new(), &mut cache, &Settings::default(), &monitor).await;
+        assert!(!results[0].cli_access_expired);
     }
 }

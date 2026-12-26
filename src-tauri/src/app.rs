@@ -1422,7 +1422,9 @@ fn needs_cli_reauth(app: &AppHandle, provider: Provider, id: &str) -> (bool, boo
     let acct = snapshot.accounts.iter().find(|a| a.provider == provider && a.id == id);
     let email = acct.and_then(|a| a.email.clone());
     let expired_or_rejected = acct.is_some_and(|a| {
-        a.cli_rejected || a.cli_ends_at.is_some_and(|t| t <= chrono::Utc::now())
+        a.cli_rejected
+            || (a.provider == Provider::Codex && a.cli_access_expired)
+            || a.cli_ends_at.is_some_and(|t| t <= chrono::Utc::now())
     });
     (!in_vault || expired_or_rejected, in_vault, email)
 }

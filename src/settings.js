@@ -167,6 +167,7 @@ function signInChips(p, a) {
     ended ? `<em class="chip unexpected" title="${esc(t("monitorEnded"))}">${t("monitorEndedChip")}</em>` : "",
     monitoring ? `<em class="chip unexpected" title="${esc(t("monitorRejectedHint"))}">${t("monitorRejected")}</em>` : "",
     a.cli_rejected ? `<em class="chip unexpected" title="${esc(t("cliRejectedHint", { cli }))}">${t("cliRejected")}</em>` : "",
+    a.active && a.cli_access_expired && !a.cli_rejected ? `<em class="chip unexpected" title="${esc(t("cliAccessExpiredHint"))}">${t("cliAccessExpired")}</em>` : "",
     ends ? `<em class="chip ${ends.ended ? "unexpected" : "outside"}" title="${esc(ends.hint)}">${esc(ends.label)}</em>` : "",
   ].join("");
 }

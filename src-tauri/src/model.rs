@@ -104,6 +104,12 @@ pub struct AccountUsage {
     /// soon as that login is renewed or works again; the CLI signs in again on its own.
     #[serde(default)]
     pub cli_rejected: bool,
+    /// The saved Codex CLI access token's JWT `exp` has passed. Unlike `cli_rejected` (which
+    /// requires observing a live 401), this flags stale Codex logins immediately even while
+    /// independent monitoring keeps reading usage. SlopBar never rotates Codex's single-use
+    /// refresh token on the CLI's behalf.
+    #[serde(default)]
+    pub cli_access_expired: bool,
     /// When the account's saved CLI sign-in (its vault slot) ends: the date the provider set when
     /// it was made (Claude: about 30 days later; Claude Code saves it as `refreshTokenExpiresAt`).
     /// Renewing never moves it; only a new sign-in does. None when the saved login does not say
