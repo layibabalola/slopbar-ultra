@@ -97,6 +97,8 @@ function accountRow(p, a) {
     ? `<em class="chip resets ${held.some((r) => r.usable) ? "live" : ""}" aria-label="${esc(t("resetsHeld", { n: total }))}"
         title="${esc([t("resetsTitle"), ...held.map(resetText), ...(p === "claude" ? [t("resetClaim")] : [])].join("\n"))}">↺ ${total}</em>`
     : "";
+  const cliNeedsReconnect = a.active && !String(a.id ?? "").startsWith("antigravity:") && (a.cli_rejected || a.cli_access_expired);
+  const cliCmd = p === "claude" ? "claude /login" : p === "codex" ? "codex login" : "gemini";
   return `
     <div class="account" data-key="${p}:${esc(a.id)}">
       <div class="avatar" style="background:hsl(${hue(a.id)} 55% 48%)">${esc(initial(a))}</div>
@@ -121,6 +123,8 @@ function accountRow(p, a) {
         ${windowResets}
         ${a.stale && a.fetched_at ? `<small>${esc(t(reading.shared ? "lastObservedHere" : "lastObserved", { t: duration(Math.max(1, Math.round((Date.now() - new Date(a.fetched_at)) / 60000))) }))}</small>` : ""}
         ${a.error || a.monitor_error ? `<small>${esc(accountErrorText(p, a))}</small>` : ""}
+        ${cliNeedsReconnect ? `<small class="cli-auth-error">${esc(a.cli_rejected ? t("cliRejectedHint", { cli: cliCmd }) : t("cliAccessExpiredHint"))}</small>` : ""}
+        ${cliNeedsReconnect ? `<button class="btn danger" data-reconnect-cli="${p}" data-id="${esc(a.id)}">${t("reconnectCli")}</button>` : ""}
         ${!a.monitor_connected || a.monitor_renewal || ["monitor_reconnect", "monitor_storage", "monitor_wrong_account", "monitor_network", "monitor_uncertain"].includes(a.monitor_error ?? a.error)
           ? `<button class="btn" data-monitor="${p}" data-id="${esc(a.id)}">${t(a.monitor_connected ? "monitorReconnect" : "monitorConnect")}</button>`
           : ""}
@@ -290,6 +294,17 @@ $("accounts").addEventListener("click", async (e) => {
       $("add-hint").hidden = false;
     } catch (err) { alert(err === "active" ? t("activeCantRemove") : errorText("", String(err))); }
     finally { revokeAll.disabled = false; }
+    return;
+  }
+  const reconnectCli = e.target.closest("[data-reconnect-cli]");
+  if (reconnectCli) {
+    reconnectCli.disabled = true;
+    try {
+      const reply = await invoke("reconnect_cli", { provider: reconnectCli.dataset.reconnectCli, id: reconnectCli.dataset.id });
+      if (reply?.accounts) snapshot = reply;
+      $("add-hint").textContent = t("reconnectCliStarted"); $("add-hint").hidden = false;
+    } catch (err) { alert(errorText(providerName(reconnectCli.dataset.reconnectCli), String(err))); }
+    finally { reconnectCli.disabled = false; }
     return;
   }
   const monitor = e.target.closest("[data-monitor]");

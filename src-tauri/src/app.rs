@@ -1505,6 +1505,25 @@ async fn switch_account(app: AppHandle, provider: Provider, id: String) -> Resul
     agent_switch(&app, provider, id, true).await
 }
 
+/// Starts a fresh CLI sign-in for `(provider, id)` (including the currently active account)
+/// without switching away manually, replacing the expired or rejected login when complete.
+#[tauri::command]
+async fn reconnect_cli(app: AppHandle, provider: Provider, id: String) -> Result<serde_json::Value, String> {
+    if id.starts_with("antigravity:") {
+        return Err("antigravity_managed_externally".into());
+    }
+    let in_vault = accounts::load_slots().iter().any(|s| s.provider == provider && s.id == id);
+    let email = app.state::<AppState>().snapshot.lock().unwrap()
+        .accounts.iter()
+        .find(|a| a.provider == provider && a.id == id)
+        .and_then(|a| a.email.clone());
+    reauth_and_switch(app.clone(), provider, id, in_vault, email).await?;
+    let snapshot = do_refresh(&app).await;
+    let mut result = serde_json::to_value(snapshot).map_err(|e| e.to_string())?;
+    result["reauth_started"] = serde_json::json!(true);
+    Ok(result)
+}
+
 /// Opens a terminal running the CLI's own sign-in; the account appears once it finishes.
 #[tauri::command]
 async fn add_account(app: AppHandle, provider: Provider) -> Result<(), String> {
@@ -6823,6 +6842,7 @@ pub fn run() {
             panel_drawn,
             set_menu_labels,
             switch_account,
+            reconnect_cli,
             add_account,
             connect_monitoring,
             disconnect_monitoring,
