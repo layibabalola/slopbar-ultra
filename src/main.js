@@ -241,6 +241,7 @@ function renderDetails(snap) {
         const places = placesText(a);
         // A saved CLI sign-in that ended or ends soon, said before anyone presses Use.
         const cli = cliSignInText(a);
+        const cliNeedsReconnect = a.active && !String(a.id ?? "").startsWith("antigravity:") && (a.cli_rejected || a.cli_access_expired);
         const meta = [from, places.inUse || (a.alias ? a.email : ""), ...places.seen, a.leased ? t("leased", { purpose: a.leased }) : "", a.used_outside ? t("usedOutside") : "", a.org, stale]
           .filter(Boolean).join(" · ") || " ";
         return `
@@ -259,6 +260,7 @@ function renderDetails(snap) {
           <div class="acc-meta" title="${esc([meta, a.leased ? t("leasedHint") : "", a.used_outside ? t("usedOutsideHint") : ""].filter(Boolean).join("\n"))}">${esc(meta)}</div>
           ${a.error || a.monitor_error ? `<div class="error ${coveredMonitoring(a) ? "covered" : ""}">${esc(accountErrorText(PROVIDER_NAME[provider], a))}</div>` : ""}
           ${cli ? `<div class="error" title="${esc(cli.hint)}">${esc(cli.label)}</div>` : ""}
+          ${cliNeedsReconnect ? `<div class="error" title="${esc(t("reconnectCliHint"))}">${esc(a.cli_rejected ? t("cliRejected") : t("cliAccessExpired"))}</div><button class="monitor reconnect-cli" data-reconnect-cli="${provider}" data-id="${esc(a.id)}">${t("reconnectCli")}</button>` : ""}
           ${!a.monitor_connected || a.monitor_renewal || ["monitor_reconnect", "monitor_storage", "monitor_wrong_account", "monitor_network", "monitor_uncertain"].includes(a.monitor_error ?? a.error)
             ? `<button class="monitor" data-provider="${provider}" data-id="${esc(a.id)}">${t(a.monitor_connected ? "monitorReconnect" : "monitorConnect")}</button>` : ""}
           ${a.monitor_connected ? `<button class="monitor" data-disconnect="true" data-provider="${provider}" data-id="${esc(a.id)}">${t("monitorDisconnect")}</button>` : ""}
@@ -318,8 +320,14 @@ function renderCompactList(snap) {
       : t("monitorMark");
     const monitorLabel = `${t(a.monitor_connected ? "monitorReconnect" : "monitorConnect")}: ${accountName(a)}`;
     const shownByMonitorMark = monitorMark && SIGN_IN_ERRORS.includes(a.error ?? a.monitor_error);
+    const activeCliProblem = a.active && a.cli_rejected
+      ? t("cliRejected")
+      : a.active && a.cli_access_expired
+        ? t("cliAccessExpired")
+        : "";
     const problem = ((coveredMonitoring(a) && a.provider !== "gemini") || shownByMonitorMark ? "" : accountErrorText(PROVIDER_NAME[a.provider], a))
-      || (cli?.ended ? cli.label : "");
+      || (cli?.ended ? cli.label : "")
+      || activeCliProblem;
     const used = w ? `${Math.round(w.used_percent)}%` : "—";
     const usedText = w ? [`${windowLabel(w)}: ${used} ${t("used")}`, r.from].filter(Boolean).join(", ") : t("usageUnknown");
     const tip = accountTip(a, { sub: subs[key], trail: r.shared ? null : trails[key], creditAdvice: creditAdvice[key] });
@@ -388,6 +396,17 @@ function patch(container, html) {
 $accounts.addEventListener("click", async (e) => {
   // The rows just moved: this click was aimed at another account's row (see rowsMovedAt).
   if (performance.now() - rowsMovedAt < MOVED_CLICK_MS) return;
+  const reconnectCli = e.target.closest("button[data-reconnect-cli]");
+  if (reconnectCli) {
+    reconnectCli.disabled = true;
+    try {
+      const result = await invoke("reconnect_cli", { provider: reconnectCli.dataset.reconnectCli, id: reconnectCli.dataset.id });
+      if (result?.accounts) render(result);
+      showToast(t("reconnectCliStarted"));
+    } catch (err) { showToast(errorText(PROVIDER_NAME[reconnectCli.dataset.reconnectCli], String(err))); }
+    finally { reconnectCli.disabled = false; }
+    return;
+  }
   const monitor = e.target.closest("button.monitor");
   if (monitor) {
     monitor.disabled = true;

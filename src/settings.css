@@ -290,6 +290,9 @@ input[type="range"]:active::-webkit-slider-thumb { background: radial-gradient(c
 .account > .remove { grid-column: 5; grid-row: 1; }
 .monitor-state { grid-column: 2 / -1; grid-row: 2; display: flex; flex-direction: column; gap: 5px; font-size: 12px; color: var(--dim); }
 .monitor-state small { display: block; white-space: normal; }
+.monitor-state small.cli-auth-error { color: var(--bad); }
+.btn.danger { border-color: var(--bad); color: var(--bad); }
+.btn.danger:hover { background: color-mix(in srgb, var(--bad) 12%, transparent); }
 .window-resets { display: flex; flex-direction: column; gap: 4px; font-variant-numeric: tabular-nums; }
 .monitor-state .btn { align-self: flex-start; }
 .meter.stale { opacity: .65; }
