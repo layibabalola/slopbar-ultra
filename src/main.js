@@ -261,6 +261,7 @@ function renderDetails(snap) {
           ${a.error || a.monitor_error ? `<div class="error ${coveredMonitoring(a) ? "covered" : ""}">${esc(accountErrorText(PROVIDER_NAME[provider], a))}</div>` : ""}
           ${cli ? `<div class="error" title="${esc(cli.hint)}">${esc(cli.label)}</div>` : ""}
           ${cliNeedsReconnect ? `<div class="error" title="${esc(t("reconnectCliHint"))}">${esc(a.cli_rejected ? t("cliRejected") : t("cliAccessExpired"))}</div><button class="monitor reconnect-cli" data-reconnect-cli="${provider}" data-id="${esc(a.id)}">${t("reconnectCli")}</button>` : ""}
+          ${["agy_sign_in_required", "agy_timeout", "agy_bad_response"].includes(a.error) ? `<button class="monitor reconnect-cli" data-agy-login="true" data-provider="${provider}" data-id="${esc(a.id)}">${t("agySignInAction")}</button>` : ""}
           ${!a.monitor_connected || a.monitor_renewal || ["monitor_reconnect", "monitor_storage", "monitor_wrong_account", "monitor_network", "monitor_uncertain"].includes(a.monitor_error ?? a.error)
             ? `<button class="monitor" data-provider="${provider}" data-id="${esc(a.id)}">${t(a.monitor_connected ? "monitorReconnect" : "monitorConnect")}</button>` : ""}
           ${a.monitor_connected ? `<button class="monitor" data-disconnect="true" data-provider="${provider}" data-id="${esc(a.id)}">${t("monitorDisconnect")}</button>` : ""}
@@ -330,13 +331,14 @@ function renderCompactList(snap) {
     const problem = ((coveredMonitoring(a) && a.provider !== "gemini") || shownByMonitorMark ? "" : accountErrorText(PROVIDER_NAME[a.provider], a))
       || (cli?.ended ? cli.label : "")
       || activeCliProblem;
+    const agyNeedsLogin = ["agy_sign_in_required", "agy_timeout", "agy_bad_response"].includes(a.error);
     const problemAction = !problem ? ""
-      : a.error === "agy_sign_in_required" ? "agy-login"
+      : agyNeedsLogin ? "agy-login"
       : (cliNeedsReconnect || (cli?.ended && !tokenOnly && !antigravity)) ? "reconnect-cli"
       : (SIGN_IN_ERRORS.includes(monitorErr) || a.monitor_renewal === "ended" || a.monitor_renewal === "refused") ? "connect-monitoring"
       : "open-settings";
     const problemTitle = !problem ? ""
-      : problemAction === "agy-login" ? t("agy_sign_in_required")
+      : problemAction === "agy-login" ? t(a.error)
       : problemAction === "reconnect-cli" ? `${problem} — ${t("reconnectCliHint")}`
       : problemAction === "connect-monitoring" ? `${problem} — ${t(a.monitor_connected ? "monitorReconnect" : "monitorConnect")}`
       : problem;
@@ -429,6 +431,16 @@ $accounts.addEventListener("click", async (e) => {
       }
     } catch (err) { showToast(errorText(PROVIDER_NAME[problemBtn.dataset.provider], String(err))); }
     finally { problemBtn.disabled = false; }
+    return;
+  }
+  const agyLoginBtn = e.target.closest("button[data-agy-login]");
+  if (agyLoginBtn) {
+    agyLoginBtn.disabled = true;
+    try {
+      await invoke("start_agy_login");
+      showToast(t("agySignInStarted"));
+    } catch (err) { showToast(errorText(PROVIDER_NAME[agyLoginBtn.dataset.provider], String(err))); }
+    finally { agyLoginBtn.disabled = false; }
     return;
   }
   const reconnectCli = e.target.closest("button[data-reconnect-cli]");
