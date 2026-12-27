@@ -227,6 +227,8 @@ const MESSAGES = {
     monitorConnect: "Connect monitoring", monitorReconnect: "Reconnect monitoring",
     monitorConnected: "Independent monitoring connected", monitorPending: "Finish the monitoring sign-in in the opened terminal. Your active account stays the same.",
     monitor_setup: "Connect monitoring once to keep this account's usage available while idle.",
+    agy_sign_in_required: "Antigravity CLI (agy) is signed out on this PC — run `agy login` (or click !) to restore Gemini usage.",
+    agySignInStarted: "Opened Antigravity CLI sign-in (`agy login`). Finish signing in to restore usage.",
     monitor_reconnect: "Monitoring sign-in needs reconnecting. No account use is required.",
     monitor_storage: "Could not save or read the monitoring login. Check available disk space and file access.",
     monitor_network: "Monitoring service unavailable — retrying shortly.", monitorProxy: "Monitoring can't renew its sign-in: {reason}",

@@ -391,6 +391,9 @@ async fn fetch_one_with(client: &reqwest::Client, slot: &Slot, monitor: &Monitor
                     return Ok(live);
                 }
                 Err(error) if error.starts_with("rate_limited") => return Err(error),
+                Err(fallback_err) if error == "http_403" && fallback_err == "monitor_setup" => {
+                    return Err("agy_sign_in_required".into());
+                }
                 Err(_) => {}
             }
             Err(error)
@@ -864,6 +867,45 @@ mod tests {
         assert_eq!(usage.0.lock().unwrap().as_slice(), ["gm-oauth-access", ""]);
         assert_eq!(live.windows[0].used_percent, 22.0);
         assert!(live.monitor_error.is_none(), "http_403 on consumer Antigravity without Code Assist project does not poison live agy usage");
+    }
+
+    #[tokio::test]
+    async fn active_antigravity_403_with_signed_out_agy_reports_agy_sign_in_required() {
+        struct SignedOutAgy;
+        impl Usage for SignedOutAgy {
+            async fn fetch(&self, _: Provider, token: &str, _: Option<&str>, _: bool, _: &evidence::Observer<'_>) -> Result<Fetched, String> {
+                if !token.is_empty() {
+                    return Err("http_403".into());
+                }
+                Err("monitor_setup".into())
+            }
+        }
+        let dir = TempDir::new();
+        let monitor = Monitor::new(dir.0.join("monitoring"));
+        let expected = Slot {
+            id: "antigravity:fleet@example.invalid".into(),
+            provider: Provider::Gemini,
+            email: Some("fleet@example.invalid".into()),
+            plan: None,
+            org: None,
+            data: serde_json::json!({ "kind": "antigravity", "email": "fleet@example.invalid" }),
+        };
+        let verified = Slot {
+            id: "google-sub-7".into(),
+            provider: Provider::Gemini,
+            email: Some("fleet@example.invalid".into()),
+            plan: None,
+            org: None,
+            data: serde_json::json!({ "kind": "oauth", "oauth_creds": {
+                "access_token": "gm-oauth-access",
+                "refresh_token": "gm-oauth-refresh",
+                "expiry_date": (Utc::now() + chrono::Duration::hours(1)).timestamp_millis(),
+            } }),
+        };
+        monitor.connect(&expected, &verified, &[]).await.unwrap();
+        let client = crate::net::builder().build().unwrap();
+        let res = fetch_one_with(&client, &expected, &monitor, true, false, &SignedOutAgy).await;
+        assert_eq!(res.err().as_deref(), Some("agy_sign_in_required"));
     }
 
     #[test]

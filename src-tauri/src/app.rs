@@ -1524,6 +1524,28 @@ async fn reconnect_cli(app: AppHandle, provider: Provider, id: String) -> Result
     Ok(result)
 }
 
+/// Opens a visible terminal running `agy login` so a consumer Antigravity account whose Code Assist
+/// API returns 403 can sign in locally and resume live `agy usage --json` polling.
+#[tauri::command]
+async fn start_agy_login() -> Result<(), String> {
+    let exe = crate::cli::find_antigravity().ok_or("CLI not found")?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let mut cmd = std::process::Command::new(crate::cli::cmd_exe());
+        cmd.args(["/d", "/c", "start", "Antigravity sign-in", &exe.to_string_lossy(), "login"])
+            .creation_flags(CREATE_NO_WINDOW);
+        cmd.spawn().map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = exe;
+        Err("unsupported_platform".into())
+    }
+}
+
 /// Opens a terminal running the CLI's own sign-in; the account appears once it finishes.
 #[tauri::command]
 async fn add_account(app: AppHandle, provider: Provider) -> Result<(), String> {
@@ -6843,6 +6865,7 @@ pub fn run() {
             set_menu_labels,
             switch_account,
             reconnect_cli,
+            start_agy_login,
             add_account,
             connect_monitoring,
             disconnect_monitoring,

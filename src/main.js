@@ -331,10 +331,12 @@ function renderCompactList(snap) {
       || (cli?.ended ? cli.label : "")
       || activeCliProblem;
     const problemAction = !problem ? ""
+      : a.error === "agy_sign_in_required" ? "agy-login"
       : (cliNeedsReconnect || (cli?.ended && !tokenOnly && !antigravity)) ? "reconnect-cli"
       : (SIGN_IN_ERRORS.includes(monitorErr) || a.monitor_renewal === "ended" || a.monitor_renewal === "refused") ? "connect-monitoring"
       : "open-settings";
     const problemTitle = !problem ? ""
+      : problemAction === "agy-login" ? t("agy_sign_in_required")
       : problemAction === "reconnect-cli" ? `${problem} — ${t("reconnectCliHint")}`
       : problemAction === "connect-monitoring" ? `${problem} — ${t(a.monitor_connected ? "monitorReconnect" : "monitorConnect")}`
       : problem;
@@ -349,7 +351,7 @@ function renderCompactList(snap) {
         <span class="provider-mark ${a.provider}" role="img" aria-label="${PROVIDER_NAME[a.provider]}">${MARK[a.provider]}</span>
         <span class="who"><span class="name">${esc(accountName(a))}</span>${where
           ? `<small class="where"><span class="glyph" aria-hidden="true">\uE977</span>${esc(where)}</small>` : ""}</span>
-        ${problem ? `<button type="button" class="problem${problemAction === "reconnect-cli" ? " cli-fix" : ""}" data-problem-action="${problemAction}" data-provider="${a.provider}" data-id="${esc(a.id)}" title="${esc(problemTitle)}" aria-label="${esc(problemTitle)}">!</button>` : ""}
+        ${problem ? `<button type="button" class="problem${problemAction === "reconnect-cli" || problemAction === "agy-login" ? " cli-fix" : ""}" data-problem-action="${problemAction}" data-provider="${a.provider}" data-id="${esc(a.id)}" title="${esc(problemTitle)}" aria-label="${esc(problemTitle)}">!</button>` : ""}
         ${monitorMark ? `<button class="monitor mark${monitorNeedsReauth ? " renew" : ""}" data-provider="${a.provider}" data-id="${esc(a.id)}" title="${esc(monitorTitle)}" aria-label="${esc(monitorLabel)}">${MONITOR_OFF_ICON}</button>` : ""}
         ${overlapBadge(a)}
         ${sparkline(trails[key], { tooltip: false, silent: r.shared })}
@@ -412,7 +414,10 @@ $accounts.addEventListener("click", async (e) => {
     const args = { provider: problemBtn.dataset.provider, id: problemBtn.dataset.id };
     problemBtn.disabled = true;
     try {
-      if (action === "reconnect-cli") {
+      if (action === "agy-login") {
+        await invoke("start_agy_login");
+        showToast(t("agySignInStarted"));
+      } else if (action === "reconnect-cli") {
         const result = await invoke("reconnect_cli", args);
         if (result?.accounts) render(result);
         showToast(t("reconnectCliStarted"));
