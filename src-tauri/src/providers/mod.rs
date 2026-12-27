@@ -391,8 +391,14 @@ async fn fetch_one_with(client: &reqwest::Client, slot: &Slot, monitor: &Monitor
                     return Ok(live);
                 }
                 Err(error) if error.starts_with("rate_limited") => return Err(error),
-                Err(fallback_err) if error == "http_403" && fallback_err == "monitor_setup" => {
-                    return Err("agy_sign_in_required".into());
+                Err(fallback_err) if error == "http_403" => {
+                    return Err(match fallback_err.as_str() {
+                        "monitor_setup" | "token_invalid" => "agy_sign_in_required",
+                        "timeout" => "agy_timeout",
+                        "CLI not found" => "agy_missing",
+                        "bad_response" => "agy_bad_response",
+                        _ => "agy_sign_in_required",
+                    }.into());
                 }
                 Err(_) => {}
             }
@@ -906,6 +912,53 @@ mod tests {
         let client = crate::net::builder().build().unwrap();
         let res = fetch_one_with(&client, &expected, &monitor, true, false, &SignedOutAgy).await;
         assert_eq!(res.err().as_deref(), Some("agy_sign_in_required"));
+    }
+
+    #[tokio::test]
+    async fn active_antigravity_403_surfaces_explicit_agy_fallback_errors() {
+        struct FailingAgy(&'static str);
+        impl Usage for FailingAgy {
+            async fn fetch(&self, _: Provider, token: &str, _: Option<&str>, _: bool, _: &evidence::Observer<'_>) -> Result<Fetched, String> {
+                if !token.is_empty() {
+                    return Err("http_403".into());
+                }
+                Err(self.0.into())
+            }
+        }
+        let dir = TempDir::new();
+        let monitor = Monitor::new(dir.0.join("monitoring"));
+        let expected = Slot {
+            id: "antigravity:fleet@example.invalid".into(),
+            provider: Provider::Gemini,
+            email: Some("fleet@example.invalid".into()),
+            plan: None,
+            org: None,
+            data: serde_json::json!({ "kind": "antigravity", "email": "fleet@example.invalid" }),
+        };
+        let verified = Slot {
+            id: "google-sub-7".into(),
+            provider: Provider::Gemini,
+            email: Some("fleet@example.invalid".into()),
+            plan: None,
+            org: None,
+            data: serde_json::json!({ "kind": "oauth", "oauth_creds": {
+                "access_token": "gm-oauth-access",
+                "refresh_token": "gm-oauth-refresh",
+                "expiry_date": (Utc::now() + chrono::Duration::hours(1)).timestamp_millis(),
+            } }),
+        };
+        monitor.connect(&expected, &verified, &[]).await.unwrap();
+        let client = crate::net::builder().build().unwrap();
+        for (raw, mapped) in [
+            ("monitor_setup", "agy_sign_in_required"),
+            ("token_invalid", "agy_sign_in_required"),
+            ("timeout", "agy_timeout"),
+            ("CLI not found", "agy_missing"),
+            ("bad_response", "agy_bad_response"),
+        ] {
+            let res = fetch_one_with(&client, &expected, &monitor, true, false, &FailingAgy(raw)).await;
+            assert_eq!(res.err().as_deref(), Some(mapped), "raw fallback error: {raw}");
+        }
     }
 
     #[test]
